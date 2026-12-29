@@ -21,7 +21,11 @@ pub fn confirm(title: &str, text: &str) -> bool {
         };
         r == IDYES
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        crate::mac::confirm(title, text)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         rfd::MessageDialog::new()
             .set_level(rfd::MessageLevel::Warning)
@@ -96,9 +100,9 @@ mod imp {
 
 /// Ввод текста на Windows: каждый UTF-16 символ — отдельные SendInput «нажать» и «отпустить»
 /// (KEYEVENTF_UNICODE) с паузами. Пачка событий от enigo в Блокноте Windows 11 теряла
-/// и дублировала символы. Возвращает false, если прервали стоп-клавишей.
+/// и дублировала символы. Стоп прерывает ввод с ошибкой.
 #[cfg(windows)]
-pub fn type_unicode(text: &str, stop: &std::sync::atomic::AtomicBool) -> Result<bool, String> {
+pub fn type_unicode(text: &str, stop: &crate::killswitch::Stop) -> Result<(), String> {
     use std::time::Duration;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
@@ -121,9 +125,7 @@ pub fn type_unicode(text: &str, stop: &std::sync::atomic::AtomicBool) -> Result<
     }
     let mut buf = [0u16; 2];
     for c in text.chars() {
-        if crate::killswitch::stopped(stop) {
-            return Ok(false);
-        }
+        stop.check()?;
         for &unit in c.encode_utf16(&mut buf).iter() {
             send(unit, false)?;
             std::thread::sleep(Duration::from_millis(4));
@@ -131,7 +133,7 @@ pub fn type_unicode(text: &str, stop: &std::sync::atomic::AtomicBool) -> Result<
         }
         std::thread::sleep(Duration::from_millis(14));
     }
-    Ok(true)
+    Ok(())
 }
 
 /// Вставка текста через буфер обмена (Windows): сохранить текст буфера пользователя,
@@ -271,11 +273,14 @@ mod imp {
     pub fn bring_to_front(_id: u32) -> bool {
         false
     }
+    #[cfg(not(target_os = "macos"))] // на macOS — mac::not_password
     pub fn focus_in_password_field(_id: u32) -> bool {
         false
     }
 }
 
-pub use imp::{bring_to_front, focus_in_password_field};
+pub use imp::bring_to_front;
+#[cfg(not(target_os = "macos"))]
+pub use imp::focus_in_password_field;
 #[cfg(windows)]
 pub use imp::point_owner_pid;

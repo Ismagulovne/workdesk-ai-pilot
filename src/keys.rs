@@ -2,16 +2,43 @@
 
 use enigo::Key;
 
+/// Клавиши для нажатия в текущей раскладке.
+pub fn combo(text: &str) -> Result<Vec<Key>, String> {
+    let keys = parse_combo(text)?;
+    #[cfg(target_os = "macos")]
+    let keys = resolve(keys, crate::mac::layout_key)?;
+    Ok(keys)
+}
+
 pub fn parse_combo(text: &str) -> Result<Vec<Key>, String> {
     let parts: Vec<&str> = text.split('+').map(str::trim).filter(|p| !p.is_empty()).collect();
     if parts.is_empty() {
         // «+» как самостоятельная клавиша
-        if text.trim() == "+" {
-            return Ok(vec![Key::Unicode('+')]);
-        }
-        return Err("пустое сочетание клавиш".into());
+        return if text.trim() == "+" { Ok(vec![Key::Unicode('+')]) } else { Err("пустое сочетание клавиш".into()) };
     }
     parts.iter().map(|p| parse_key(p)).collect()
+}
+
+/// macOS: символ → код клавиши текущей раскладки. Библиотека ввода для ненайденного символа
+/// молча берёт код 0, то есть клавишу A; здесь ненайденный символ — ошибка.
+#[cfg(target_os = "macos")]
+fn resolve(keys: Vec<Key>, find: impl Fn(char, bool) -> Option<crate::mac::Hit>) -> Result<Vec<Key>, String> {
+    let shortcut = keys.iter().any(|k| matches!(k, Key::Meta | Key::Control));
+    let mut out = Vec::with_capacity(keys.len() + 1);
+    for k in keys {
+        let Key::Unicode(c) = k else {
+            out.push(k);
+            continue;
+        };
+        let hit = find(c, shortcut).ok_or_else(|| {
+            format!("клавиши «{c}» нет в текущей раскладке, ничего не нажато. Чтобы ввести текст, используйте type")
+        })?;
+        if hit.shift && !out.contains(&Key::Shift) {
+            out.push(Key::Shift);
+        }
+        out.push(Key::Other(hit.code.into()));
+    }
+    Ok(out)
 }
 
 pub fn parse_key(name: &str) -> Result<Key, String> {
@@ -93,5 +120,21 @@ mod tests {
         assert_eq!(parse_combo("ctrl+shift+T").unwrap().len(), 3);
         assert!(parse_combo("ctrl+nonsense").is_err());
         assert_eq!(parse_combo("+").unwrap(), vec![Key::Unicode('+')]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn missing_key_is_error_not_a() {
+        use crate::mac::Hit;
+        let find = |c: char, shortcut: bool| match (c, shortcut) {
+            ('s', true) => Some(Hit { code: 1, shift: false }),
+            ('+', _) => Some(Hit { code: 24, shift: true }),
+            _ => None,
+        };
+        let e = resolve(vec![Key::Unicode('ы')], find).unwrap_err();
+        assert!(e.contains("«ы»"), "{e}");
+        assert_eq!(resolve(vec![Key::Meta, Key::Unicode('s')], find).unwrap(), vec![Key::Meta, Key::Other(1)]);
+        assert_eq!(resolve(vec![Key::Unicode('+')], find).unwrap(), vec![Key::Shift, Key::Other(24)]);
+        assert_eq!(resolve(vec![Key::Return], find).unwrap(), vec![Key::Return]);
     }
 }

@@ -2,19 +2,15 @@
 //! с проверками безопасности перед каждым действием.
 
 use crate::config::Config;
-use crate::{keys, killswitch, platform, policy};
+use crate::killswitch::{self, Stop};
+use crate::{keys, platform, policy};
 use base64::Engine;
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use image::{imageops::FilterType, DynamicImage, ImageFormat, RgbaImage};
 use serde_json::{json, Value};
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
 use xcap::Window;
-
-pub const STOPPED: &str = "Остановлено пользователем (Ctrl+Alt+Q или мышь в углу экрана). \
-Управление окном отозвано. Прекратите действия и спросите человека, продолжать ли; \
-продолжить можно только после нового разрешения (select_window).";
 
 pub enum Out {
     Text(String),
@@ -52,10 +48,19 @@ struct Shot {
 
 pub struct Pilot {
     cfg: Config,
-    stop: Arc<AtomicBool>,
+    stop: Arc<Stop>,
     enigo: Option<Enigo>,
     target: Option<Target>,
     shot: Option<Shot>,
+    /// Левая кнопка нажата нами (left_mouse_down) и ещё не отпущена.
+    left_down: bool,
+}
+
+/// Процесс завершается или окно освобождено — кнопка не должна остаться нажатой.
+impl Drop for Pilot {
+    fn drop(&mut self) {
+        self.release_button();
+    }
 }
 
 fn es<T: std::fmt::Display>(x: T) -> String {
@@ -150,9 +155,36 @@ pub fn windows_json(cfg: &Config) -> Result<Value, String> {
     Ok(Value::Array(out))
 }
 
+/// Список запретов есть, а прочитать текст окна нельзя: где запретная цель — неизвестно, поэтому отказ.
+fn blocklist_blind(e: &str) -> Result<(), String> {
+    crate::journal::write("blocklist_unavailable", None, json!({}), Err(e));
+    Err(format!(
+        "Не выполнено: у пользователя есть список запретов, а проверить текст в окне не удалось ({e}). \
+         Клик и Enter отклоняются, чтобы не задеть запретную цель. Попросите человека выполнить это действие самому."
+    ))
+}
+
+/// Под точкой должно быть именно выбранное окно: другое окно того же приложения — тоже помеха.
+#[cfg(any(target_os = "macos", test))]
+fn cover_verdict(target: u32, under: Option<u32>) -> Result<(), String> {
+    match under {
+        Some(id) if id == target => Ok(()),
+        Some(_) => Err("точку перекрывает другое окно — выведите выбранное окно наверх и сделайте новый screenshot".into()),
+        None => Err("не удалось определить, какое окно находится в этой точке, — действие отклонено".into()),
+    }
+}
+
 impl Pilot {
-    pub fn new(cfg: Config, stop: Arc<AtomicBool>) -> Self {
-        Pilot { cfg, stop, enigo: None, target: None, shot: None }
+    pub fn new(cfg: Config, stop: Arc<Stop>) -> Self {
+        Pilot { cfg, stop, enigo: None, target: None, shot: None, left_down: false }
+    }
+
+    fn release_button(&mut self) {
+        if std::mem::take(&mut self.left_down) {
+            if let Some(en) = self.enigo.as_mut() {
+                let _ = en.button(Button::Left, Direction::Release);
+            }
+        }
     }
 
     pub fn log_typed_text(&self) -> bool {
@@ -172,26 +204,32 @@ impl Pilot {
     // ---------- выбор окна ----------
 
     pub fn list_windows(&self) -> R {
+        #[cfg(target_os = "macos")]
+        crate::mac::ensure_screen()?;
         let v = windows_json(&self.cfg)?;
         Ok(Out::Text(serde_json::to_string_pretty(&v).map_err(es)?))
     }
 
     pub fn select_window(&mut self, id: u32) -> R {
+        #[cfg(target_os = "macos")]
+        crate::mac::ensure_screen()?;
         let w = find(id)?;
         let app = app_name(&w);
         let title = w.title().unwrap_or_default();
         let pid = w.pid().map_err(es)?;
         policy::window_allowed(&self.cfg, &app, &title)?;
         let trusted = self.cfg.trusted_apps.iter().any(|a| a.eq_ignore_ascii_case(&app));
-        if !trusted {
+        // После стопа — только новое «Да» человека, даже для доверенного приложения.
+        if !trusted || self.stop.stopped() {
             let allowed = platform::confirm(
                 "WorkDesk AI Pilot — разрешить ИИ управлять окном?",
                 &format!(
                     "ИИ-агент просит управлять окном:\n\n{app} — «{title}»\n\n\
                      Он будет видеть только это окно и нажимать в нём мышью и клавиатурой.\n\
                      Пароли, коды и платёжные данные он вводить не будет.\n\n\
-                     Остановить в любой момент: Ctrl+Alt+Q или увести мышь в левый верхний угол экрана.\n\n\
-                     Разрешить?"
+                     Остановить в любой момент: {} или увести мышь в левый верхний угол экрана.\n\n\
+                     Разрешить?",
+                    killswitch::KEYS
                 ),
             );
             if !allowed {
@@ -200,13 +238,20 @@ impl Pilot {
                 return Err("пользователь не разрешил управлять этим окном".into());
             }
         }
-        killswitch::reset(&self.stop);
+        self.release_button();
+        self.stop.reset();
         self.target = Some(Target { id, pid, app: app.clone(), title: title.clone() });
         self.shot = None;
+        // Разрешение на ввод спрашиваем только теперь, когда человек согласился отдать окно.
+        #[cfg(target_os = "macos")]
+        if !crate::mac::request_accessibility() {
+            return Ok(Out::Text(format!("Окно выбрано: {app} — «{title}». {}", crate::mac::NEED_ACCESS)));
+        }
         Ok(Out::Text(format!("Окно выбрано: {app} — «{title}». Дальше: screenshot.")))
     }
 
     pub fn release(&mut self) -> R {
+        self.release_button();
         self.target = None;
         self.shot = None;
         Ok(Out::Text("Окно освобождено, управление завершено.".into()))
@@ -216,11 +261,12 @@ impl Pilot {
         Ok(Out::Text(
             json!({
                 "window": self.target.as_ref().map(|t| json!({"id": t.id, "app": t.app, "title": t.title})),
-                "stopped": killswitch::stopped(&self.stop),
+                "stopped": self.stop.stopped(),
+                "stop_working": self.stop.alive(),
                 "last_screenshot": self.shot.as_ref().map(|s| json!([s.sent_w, s.sent_h])),
                 "config": crate::config::app_dir().join("config.json"),
                 "journal": crate::config::log_dir(),
-                "stop_hotkey": "Ctrl+Alt+Q или мышь в левый верхний угол",
+                "stop_hotkey": format!("{} или мышь в левый верхний угол", killswitch::KEYS),
             })
             .to_string(),
         ))
@@ -228,10 +274,13 @@ impl Pilot {
 
     /// Проверки перед каждым действием: стоп, окно на месте, тот же процесс, не запрещено.
     fn live(&mut self) -> Result<Window, String> {
-        if killswitch::stopped(&self.stop) {
-            self.target = None;
-            self.shot = None;
-            return Err(STOPPED.into());
+        if let Err(e) = self.stop.check_start() {
+            self.release_button();
+            if self.stop.stopped() {
+                self.target = None;
+                self.shot = None;
+            }
+            return Err(e);
         }
         let t = self
             .target
@@ -259,7 +308,7 @@ impl Pilot {
     /// Список запретов пользователя. Видеть цель на экране можно. Клик по строке с ней или по
     /// кнопке запуска («1С:Предприятие», «Войти», «ОК»…), пока она видна, — только с одобрения
     /// пользователя в системном диалоге.
-    fn guard_click(&mut self, w: &Window, sx: i32, sy: i32) -> Result<(), String> {
+    fn guard_click(&mut self, w: &Window, _sx: i32, sy: i32) -> Result<(), String> {
         if self.cfg.blocked_targets.is_empty() {
             return Ok(());
         }
@@ -267,10 +316,7 @@ impl Pilot {
         let img = w.capture_image().map_err(|e| format!("не удалось снять окно: {e}"))?;
         let lines = match crate::ocr::recognize_lines(&img) {
             Ok(l) => l,
-            Err(e) => {
-                crate::journal::write("blocklist_unavailable", None, json!({}), Err(e.as_str()));
-                return Ok(());
-            }
+            Err(e) => return blocklist_blind(&e),
         };
         let all = lines.iter().map(|l| l.0.as_str()).collect::<Vec<_>>().join("\n");
         let Some(blocked) = crate::ocr::find_protected(&all, &self.cfg.blocked_targets).map(String::from) else {
@@ -297,7 +343,10 @@ impl Pilot {
             return Ok(());
         }
         let img = w.capture_image().map_err(|e| format!("не удалось снять окно: {e}"))?;
-        let Ok(lines) = crate::ocr::recognize_lines(&img) else { return Ok(()) };
+        let lines = match crate::ocr::recognize_lines(&img) {
+            Ok(l) => l,
+            Err(e) => return blocklist_blind(&e),
+        };
         let all = lines.iter().map(|l| l.0.as_str()).collect::<Vec<_>>().join("\n");
         match crate::ocr::find_protected(&all, &self.cfg.blocked_targets).map(String::from) {
             Some(blocked) => self.ask_override(&blocked, "нажать Enter"),
@@ -337,7 +386,8 @@ impl Pilot {
 
     fn enigo(&mut self) -> Result<&mut Enigo, String> {
         if self.enigo.is_none() {
-            let en = Enigo::new(&Settings::default())
+            // Системный запрос разрешения показывает select_window, не библиотека ввода.
+            let en = Enigo::new(&Settings { open_prompt_to_get_permissions: false, ..Settings::default() })
                 .map_err(|e| format!("нет доступа к вводу (macOS: «Универсальный доступ»): {e:?}"))?;
             self.enigo = Some(en);
         }
@@ -436,7 +486,12 @@ impl Pilot {
         }
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    fn not_covered(&self, _w: &Window, sx: i32, sy: i32) -> Result<(), String> {
+        cover_verdict(self.tid(), crate::mac::window_at(sx, sy))
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
     fn not_covered(&self, w: &Window, sx: i32, sy: i32) -> Result<(), String> {
         let Some(t) = self.target.as_ref() else { return Ok(()) };
         let my_z = w.z().unwrap_or(i32::MIN);
@@ -469,23 +524,58 @@ impl Pilot {
         Ok((cx, cy))
     }
 
+    /// Принимает ли клавиши выбранное окно. macOS — именно это окно, а не любое окно приложения.
+    fn focused(&self, w: &Window) -> Result<bool, String> {
+        #[cfg(target_os = "macos")]
+        {
+            let pid = self.target.as_ref().map(|t| t.pid).unwrap_or(0);
+            let key = |w: &Window| -> Result<_, String> {
+                let g = geo(w)?;
+                Ok(((g.x, g.y, g.w, g.h), w.title().unwrap_or_default()))
+            };
+            let mut siblings = vec![];
+            for o in Window::all().map_err(es)? {
+                if o.id().ok() != Some(self.tid()) && o.pid().ok() == Some(pid) {
+                    // Окно могло закрыться, пока перебираем список.
+                    if let Ok(k) = key(&o) {
+                        siblings.push(k);
+                    }
+                }
+            }
+            crate::mac::focused_here(&crate::mac::focus(pid), &key(w)?, &siblings)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Ok(w.is_focused().unwrap_or(false))
+        }
+    }
+
     fn front_for_mouse(&self, w: &Window) {
-        if !w.is_focused().unwrap_or(false) {
+        if !self.focused(w).unwrap_or(false) {
             platform::bring_to_front(self.tid());
             std::thread::sleep(Duration::from_millis(120));
         }
     }
 
     fn ensure_keyboard(&mut self, w: &Window) -> Result<(), String> {
-        if !w.is_focused().unwrap_or(false) {
+        if !self.focused(w)? {
             platform::bring_to_front(self.tid());
             std::thread::sleep(Duration::from_millis(150));
-            if !w.is_focused().unwrap_or(false) {
-                return Err("окно не в фокусе: кликните внутри него (left_click) и повторите".into());
-            }
         }
-        let title = w.title().unwrap_or_default();
-        policy::typing_allowed(&self.cfg, &title)?;
+        self.keyboard_here(w)
+    }
+
+    /// Проверка перед самим вводом и по ходу длинного ввода: стоп жив, клавиши примет выбранное
+    /// окно, и это не окно входа и не поле пароля.
+    fn keyboard_here(&self, w: &Window) -> Result<(), String> {
+        self.stop.check()?;
+        if !self.focused(w)? {
+            return Err("окно не в фокусе: кликните внутри него (left_click) и повторите".into());
+        }
+        policy::typing_allowed(&self.cfg, &w.title().unwrap_or_default())?;
+        #[cfg(target_os = "macos")]
+        crate::mac::not_password(&crate::mac::focus(self.target.as_ref().map(|t| t.pid).unwrap_or(0)))?;
+        #[cfg(not(target_os = "macos"))]
         if platform::focus_in_password_field(self.tid()) {
             return Err("фокус в поле пароля — пароль вводит человек, попросите пользователя".into());
         }
@@ -495,23 +585,22 @@ impl Pilot {
     fn with_mods(
         &mut self,
         mods: &str,
-        f: impl FnOnce(&mut Enigo, &AtomicBool) -> Result<(), String>,
+        f: impl FnOnce(&mut Enigo, &Stop) -> Result<(), String>,
     ) -> Result<(), String> {
-        let mods: Vec<Key> = if mods.trim().is_empty() { vec![] } else { keys::parse_combo(mods)? };
+        let mods: Vec<Key> = if mods.trim().is_empty() { vec![] } else { keys::combo(mods)? };
         if let Some(k) = mods.iter().find(|k| !keys::is_modifier(k)) {
             return Err(format!("в text для мыши допускаются только модификаторы, получено {k:?}"));
         }
         let stop = self.stop.clone();
         // Повторная проверка стопа прямо перед нажатием: между проверкой окна и вводом
         // (OCR, диалог одобрения) человек мог нажать стоп.
-        if killswitch::stopped(&stop) {
-            return Err(STOPPED.into());
-        }
+        stop.check()?;
         let en = self.enigo()?;
+        let mut r = Ok(());
         for k in &mods {
-            en.key(*k, Direction::Press).map_err(ie)?;
+            r = r.and_then(|_| en.key(*k, Direction::Press).map_err(ie));
         }
-        let r = f(en, &stop);
+        let r = r.and_then(|_| f(en, &stop));
         for k in mods.iter().rev() {
             let _ = en.key(*k, Direction::Release);
         }
@@ -530,8 +619,10 @@ impl Pilot {
             }
             None => (None, self.cursor_inside(&w)?),
         };
-        if button == "left" {
+        // Без распознавания текста не отличить безобидную точку от запретной — проверяем любую кнопку.
+        if button == "left" || !cfg!(windows) {
             self.guard_click(&w, gx, gy)?;
+            self.not_covered(&w, gx, gy)?; // пока шла проверка или вопрос, окно могли закрыть
         }
         let btn = match button {
             "right" => Button::Right,
@@ -559,21 +650,22 @@ impl Pilot {
         let (ax, ay) = self.to_screen(&w, from.0, from.1)?;
         let (bx, by) = self.to_screen(&w, to.0, to.1)?;
         self.guard_click(&w, ax, ay)?;
+        self.not_covered(&w, ax, ay)?;
         self.with_mods(mods, |en, stop| {
             en.move_mouse(ax, ay, Coordinate::Abs).map_err(ie)?;
             en.button(Button::Left, Direction::Press).map_err(ie)?;
             let steps = 15;
-            for i in 1..=steps {
-                if killswitch::stopped(stop) {
-                    let _ = en.button(Button::Left, Direction::Release);
-                    return Err(STOPPED.into());
-                }
+            let r = (1..=steps).try_for_each(|i| {
+                stop.check()?;
                 let x = ax + (bx - ax) * i / steps;
                 let y = ay + (by - ay) * i / steps;
                 en.move_mouse(x, y, Coordinate::Abs).map_err(ie)?;
                 std::thread::sleep(Duration::from_millis(12));
-            }
-            en.button(Button::Left, Direction::Release).map_err(ie)
+                Ok(())
+            });
+            // Кнопку отпускаем в любом случае, в том числе после стопа.
+            let up = en.button(Button::Left, Direction::Release).map_err(ie);
+            r.and(up)
         })?;
         Ok(Out::Text("OK".into()))
     }
@@ -581,18 +673,27 @@ impl Pilot {
     pub fn mouse_move(&mut self, at: (f64, f64)) -> R {
         let w = self.live()?;
         let (x, y) = self.to_screen(&w, at.0, at.1)?;
+        self.stop.check()?;
         self.enigo()?.move_mouse(x, y, Coordinate::Abs).map_err(ie)?;
         Ok(Out::Text("OK".into()))
     }
 
     pub fn mouse_button(&mut self, down: bool) -> R {
+        if !down && self.left_down {
+            // Отпустить нажатую нами кнопку можно всегда, даже после стопа.
+            self.release_button();
+            return Ok(Out::Text("OK".into()));
+        }
         let w = self.live()?;
         if down {
             let (cx, cy) = self.cursor_inside(&w)?;
             self.guard_click(&w, cx, cy)?;
+            self.not_covered(&w, cx, cy)?;
+            self.stop.check()?;
         }
         let dir = if down { Direction::Press } else { Direction::Release };
         self.enigo()?.button(Button::Left, dir).map_err(ie)?;
+        self.left_down = down;
         Ok(Out::Text("OK".into()))
     }
 
@@ -640,16 +741,14 @@ impl Pilot {
     pub fn type_text(&mut self, text: &str) -> R {
         let w = self.live()?;
         self.ensure_keyboard(&w)?;
-        if text.contains('\n') {
+        policy::text_allowed(text)?;
+        if text.contains(['\n', '\r']) {
             self.guard_enter(&w)?;
         }
-        policy::text_allowed(text)?;
-        let stop = self.stop.clone();
+        self.keyboard_here(&w)?; // пока шла проверка или вопрос, фокус мог уйти
         #[cfg(windows)]
         {
-            if killswitch::stopped(&stop) {
-                return Err(STOPPED.into());
-            }
+            let stop = self.stop.clone();
             // Основной путь — вставка через буфер обмена: посимвольный ввод в приложениях
             // на WinUI (Блокнот Windows 11) искажал отдельные символы.
             if platform::paste_text(text)? {
@@ -665,9 +764,7 @@ impl Pilot {
                     _ => (part, None),
                 };
                 let body = body.trim_end_matches('\r');
-                if !platform::type_unicode(body, &stop)? {
-                    return Err(STOPPED.into());
-                }
+                platform::type_unicode(body, &stop)?;
                 if let Some(k) = special {
                     self.enigo()?.key(k, Direction::Click).map_err(ie)?;
                     std::thread::sleep(Duration::from_millis(20));
@@ -677,9 +774,11 @@ impl Pilot {
         }
         #[allow(unreachable_code)]
         for c in text.chars() {
-            if killswitch::stopped(&stop) {
-                return Err(STOPPED.into());
-            }
+            // macOS: перед каждым символом — то же окно и не поле пароля.
+            #[cfg(target_os = "macos")]
+            self.keyboard_here(&w)?;
+            #[cfg(not(target_os = "macos"))]
+            self.stop.check()?;
             let mut buf = [0u8; 4];
             self.enigo()?.text(c.encode_utf8(&mut buf)).map_err(ie)?;
             std::thread::sleep(Duration::from_millis(8));
@@ -690,26 +789,20 @@ impl Pilot {
     pub fn key(&mut self, combo: &str, repeat: f64) -> R {
         let w = self.live()?;
         self.ensure_keyboard(&w)?;
-        let ks = keys::parse_combo(combo)?;
+        let ks = keys::combo(combo)?;
         if ks.contains(&Key::Return) {
             self.guard_enter(&w)?;
         }
-        if killswitch::stopped(&self.stop) {
-            return Err(STOPPED.into());
-        }
         let n = (repeat.round() as i32).clamp(1, 100);
-        let stop = self.stop.clone();
-        let en = self.enigo()?;
-        for _ in 0..n {
-            if killswitch::stopped(&stop) {
-                return Err(STOPPED.into());
+        for i in 0..n {
+            // Первое нажатие могло закрыть окно или перевести фокус в поле пароля.
+            if i == 0 || cfg!(target_os = "macos") {
+                self.keyboard_here(&w)?;
+            } else {
+                self.stop.check()?;
             }
-            for k in &ks {
-                en.key(*k, Direction::Press).map_err(ie)?;
-            }
-            for k in ks.iter().rev() {
-                en.key(*k, Direction::Release).map_err(ie)?;
-            }
+            self.press(&ks)?;
+            self.unpress(&ks);
             std::thread::sleep(Duration::from_millis(15));
         }
         Ok(Out::Text("OK".into()))
@@ -718,33 +811,47 @@ impl Pilot {
     pub fn hold_key(&mut self, combo: &str, secs: f64) -> R {
         let w = self.live()?;
         self.ensure_keyboard(&w)?;
-        let ks = keys::parse_combo(combo)?;
+        let ks = keys::combo(combo)?;
+        if ks.contains(&Key::Return) {
+            self.guard_enter(&w)?;
+        }
+        self.keyboard_here(&w)?;
         let stop = self.stop.clone();
-        let en = self.enigo()?;
-        for k in &ks {
-            en.key(*k, Direction::Press).map_err(ie)?;
+        self.press(&ks)?;
+        let r = stop.sleep(secs.clamp(0.0, 300.0));
+        self.unpress(&ks);
+        r?;
+        Ok(Out::Text("OK".into()))
+    }
+
+    /// Нажать клавиши по порядку; при ошибке отпустить уже нажатые.
+    fn press(&mut self, ks: &[Key]) -> Result<(), String> {
+        for (i, k) in ks.iter().enumerate() {
+            if let Err(e) = self.enigo()?.key(*k, Direction::Press) {
+                self.unpress(&ks[..i]);
+                return Err(ie(e));
+            }
         }
-        let finished = killswitch::sleep(&stop, secs.clamp(0.0, 300.0));
-        for k in ks.iter().rev() {
-            let _ = en.key(*k, Direction::Release);
+        Ok(())
+    }
+
+    fn unpress(&mut self, ks: &[Key]) {
+        if let Ok(en) = self.enigo() {
+            for k in ks.iter().rev() {
+                let _ = en.key(*k, Direction::Release);
+            }
         }
-        if finished { Ok(Out::Text("OK".into())) } else { Err(STOPPED.into()) }
     }
 
     pub fn wait(&mut self, secs: f64) -> R {
-        if killswitch::stopped(&self.stop) {
-            return Err(STOPPED.into());
-        }
-        if killswitch::sleep(&self.stop, secs.clamp(0.0, 300.0)) {
-            Ok(Out::Text("OK".into()))
-        } else {
-            Err(STOPPED.into())
-        }
+        self.stop.check_start()?;
+        self.stop.sleep(secs.clamp(0.0, 300.0))?;
+        Ok(Out::Text("OK".into()))
     }
 
     pub fn focus_window(&mut self) -> R {
         let w = self.live()?;
-        if platform::bring_to_front(self.tid()) || w.is_focused().unwrap_or(false) {
+        if platform::bring_to_front(self.tid()) || self.focused(&w).unwrap_or(false) {
             Ok(Out::Text("Окно на переднем плане.".into()))
         } else {
             Ok(Out::Text("На этой ОС окно активируется кликом по нему (left_click внутри окна).".into()))
@@ -763,5 +870,26 @@ mod tests {
         assert!(w <= 1568 && (w * h) <= 1_160_000);
         let (w, h) = fit(2880, 1800, 1568, 1_150_000); // Retina 2x
         assert!(w <= 1568 && h < 1000);
+    }
+
+    #[test]
+    fn only_target_window_under_point() {
+        assert!(cover_verdict(7, Some(7)).is_ok());
+        assert!(cover_verdict(7, Some(8)).is_err(), "другое окно, даже того же приложения");
+        assert!(cover_verdict(7, None).is_err(), "неизвестно — отказ");
+    }
+
+    #[test]
+    fn blocklist_without_ocr_refuses() {
+        assert!(blocklist_blind("нет распознавания").unwrap_err().contains("список запретов"));
+    }
+
+    /// Нет отметки от потока стопа — любое действие отклоняется, окно при этом не отзывается.
+    #[test]
+    fn no_action_without_working_stop() {
+        let mut p = Pilot::new(Config::default(), Arc::new(Stop::new()));
+        for r in [p.wait(0.0), p.key("Return", 1.0), p.type_text("а"), p.click("left", 1, None, ""), p.screenshot()] {
+            assert!(matches!(r, Err(e) if e == killswitch::NOT_ALIVE));
+        }
     }
 }

@@ -8,6 +8,8 @@ mod config;
 mod journal;
 mod keys;
 mod killswitch;
+#[cfg(target_os = "macos")]
+mod mac;
 mod pilot;
 mod platform;
 mod ocr;
@@ -26,7 +28,8 @@ fn main() {
         return;
     }
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("{HELP}");
+        println!("{HELP}\n\nОстановить ИИ в любой момент: {} или увести мышь в левый верхний угол экрана.\n\
+                  Настройки: config.json в папке настроек WorkDeskPilot; журнал действий — в папке logs.", killswitch::KEYS);
         return;
     }
     if args.iter().any(|a| a == "--self-test") {
@@ -38,6 +41,11 @@ fn main() {
     let cfg = config::Config::load();
     if args.iter().any(|a| a == "--list-windows") {
         // Отладка без MCP: какие окна видит wdpilot.
+        #[cfg(target_os = "macos")]
+        if let Err(e) = mac::need_screen(mac::screen_granted()) {
+            eprintln!("wdpilot: {e}");
+            std::process::exit(1);
+        }
         match pilot::windows_json(&cfg) {
             Ok(v) => println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default()),
             Err(e) => {
@@ -156,7 +164,4 @@ const HELP: &str = "wdpilot — WorkDesk AI Pilot, MCP-сервер управл
 Добавить в запреты:              wdpilot --block «ТОО ФРК РОЗНИЦА»
 Убрать из запретов:              wdpilot --unblock «ТОО ФРК РОЗНИЦА»
 Проверка без экрана (CI):        wdpilot --self-test
-Версия:                          wdpilot --version
-
-Остановить ИИ в любой момент: Ctrl+Alt+Q или увести мышь в левый верхний угол экрана.
-Настройки: config.json в папке настроек WorkDeskPilot; журнал действий — в папке logs.";
+Версия:                          wdpilot --version";

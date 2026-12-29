@@ -16,9 +16,18 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 xcap = "0.9.8"
 enigo = "0.6.1"
 device_query = "4.0.1"
-rfd = "0.17.2"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 dirs = "6"
+
+# Диалог согласия: на Windows и macOS — свой системный (по умолчанию «Нет»), на Linux — rfd.
+[target.'cfg(not(any(windows, target_os = "macos")))'.dependencies]
+rfd = "0.17.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-app-kit = "0.3"
+objc2-foundation = "0.3"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = ["Foundation", "Globalization", "Graphics_Imaging", "Media_Ocr", "Security_Cryptography", "Storage_Streams", "Win32_System_WinRT"] }

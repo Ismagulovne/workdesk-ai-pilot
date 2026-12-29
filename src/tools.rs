@@ -166,5 +166,7 @@ pub fn self_test() -> i32 {
     check(unk["error"]["code"] == -32601, "неизвестный метод → -32601");
     check(crate::keys::parse_combo("ctrl+shift+t").map(|v| v.len()) == Ok(3), "разбор сочетаний");
     check(crate::policy::text_allowed("4111 1111 1111 1111").is_err(), "блок номера карты");
+    #[cfg(target_os = "macos")]
+    check(crate::mac::consent_default_is_no(), "окно согласия: Enter — «Нет»");
     fails
 }
