@@ -336,7 +336,7 @@ pub fn focus(pid: u32) -> Focus {
 
 pub const PASSWORD: &str = "фокус в поле пароля — пароль вводит человек, попросите пользователя";
 pub const PASSWORD_UNKNOWN: &str = "ввод отклонён: не удалось проверить, не поле ли это пароля. \
-Кликните в нужное поле и повторите; если не поможет — попросите человека ввести текст самому.";
+Кликните в нужное поле и повторите; если не поможет - попросите человека ввести текст самому.";
 
 /// Можно ли вводить: поле точно не парольное.
 pub fn not_password(f: &Focus) -> Result<(), String> {
@@ -554,7 +554,7 @@ mod tests {
         assert_eq!(focused_here(&text_area(), &me, &[twin.clone()]), Ok(true));
         let f = Focus { window: Some(twin.clone()), ..text_area() };
         assert_eq!(focused_here(&f, &me, &[twin]), Ok(false));
-        assert!(focused_here(&text_area(), &me, &[me.clone()]).is_err(), "одинаковые названия — не гадаем");
+        assert!(focused_here(&text_area(), &me, &[me.clone()]).is_err(), "одинаковые названия - не гадаем");
     }
 
     /// Русская раскладка в миниатюре: код 1 — «ы» (с Command — «s»), код 24 — «=», с Shift — «+».

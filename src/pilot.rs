@@ -171,8 +171,8 @@ fn blocklist_blind(e: &str) -> Result<(), String> {
 fn cover_verdict(target: u32, under: Option<u32>) -> Result<(), String> {
     match under {
         Some(id) if id == target => Ok(()),
-        Some(_) => Err("точку перекрывает другое окно — выведите выбранное окно наверх и сделайте новый screenshot".into()),
-        None => Err("не удалось определить, какое окно находится в этой точке, — действие отклонено".into()),
+        Some(_) => Err("точку перекрывает другое окно - выведите выбранное окно наверх и сделайте новый screenshot".into()),
+        None => Err("не удалось определить, какое окно находится в этой точке, - действие отклонено".into()),
     }
 }
 
@@ -687,7 +687,7 @@ impl Pilot {
                 return Ok(());
             }
             if std::time::Instant::now() >= end {
-                return Err("курсор сдвинулся с нужной точки (мышь двигает человек?) — действие отклонено".into());
+                return Err("курсор сдвинулся с нужной точки (мышь двигает человек?) - действие отклонено".into());
             }
             std::thread::sleep(Duration::from_millis(4));
         }
@@ -999,7 +999,7 @@ mod tests {
     fn only_target_window_under_point() {
         assert!(cover_verdict(7, Some(7)).is_ok());
         assert!(cover_verdict(7, Some(8)).is_err(), "другое окно, даже того же приложения");
-        assert!(cover_verdict(7, None).is_err(), "неизвестно — отказ");
+        assert!(cover_verdict(7, None).is_err(), "неизвестно - отказ");
     }
 
     #[test]

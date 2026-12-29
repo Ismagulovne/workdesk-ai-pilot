@@ -9,7 +9,7 @@ pub fn combo(text: &str) -> Result<(Vec<Key>, bool), String> {
     let enter = acts_like_enter(&keys);
     #[cfg(target_os = "macos")]
     if leaves_window(&keys) {
-        return Err(format!("сочетание «{text}» действует на всю систему, а не на выбранное окно, — оно отклонено"));
+        return Err(format!("сочетание «{text}» действует на всю систему, а не на выбранное окно, - оно отклонено"));
     }
     #[cfg(target_os = "macos")]
     let keys = resolve(keys, crate::mac::layout_key)?;
