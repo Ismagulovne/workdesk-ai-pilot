@@ -4,18 +4,30 @@ use enigo::Key;
 
 /// Клавиши для нажатия в текущей раскладке и признак `acts_like_enter`. Признак считается до
 /// перевода в коды клавиш: по коду букву уже не узнать.
+#[cfg(not(target_os = "macos"))]
 pub fn combo(text: &str) -> Result<(Vec<Key>, bool), String> {
     let keys = parse_combo(text)?;
     let enter = acts_like_enter(&keys);
-    #[cfg(target_os = "macos")]
+    Ok((keys, enter))
+}
+
+#[cfg(target_os = "macos")]
+pub fn combo(text: &str) -> Result<(Vec<Key>, bool), String> {
+    combo_in(text, crate::mac::layout_key)
+}
+
+/// То же в раскладке, которую описывает `find`.
+#[cfg(target_os = "macos")]
+fn combo_in(text: &str, find: impl Fn(char, bool) -> Option<crate::mac::Hit>) -> Result<(Vec<Key>, bool), String> {
+    let refused = || format!("сочетание «{text}» действует на всю систему, а не на выбранное окно, - оно отклонено");
+    let keys = parse_combo(text)?;
+    let enter = acts_like_enter(&keys);
     if leaves_window(&keys) {
-        return Err(format!("сочетание «{text}» действует на всю систему, а не на выбранное окно, - оно отклонено"));
+        return Err(refused());
     }
-    #[cfg(target_os = "macos")]
-    let keys = resolve(keys, crate::mac::layout_key)?;
-    #[cfg(target_os = "macos")]
+    let keys = resolve(keys, find)?;
     if takes_screenshot(&keys) {
-        return Err(format!("сочетание «{text}» действует на всю систему, а не на выбранное окно, - оно отклонено"));
+        return Err(refused());
     }
     Ok((keys, enter))
 }
@@ -195,9 +207,10 @@ mod tests {
         const KAZAKH: [Row; 4] = [(1, ["ы", "s", "Ы"]), (8, ["с", "c", "С"]), (12, ["й", "q", "Й"]), (19, ["ә", "2", "Ә"])];
         for (name, rows) in [("ABC", LATIN), ("Русская", RUSSIAN), ("Казахская", KAZAKH)] {
             let press = |text: &str| {
-                resolve(parse_combo(text).unwrap(), |c, s| {
+                combo_in(text, |c, s| {
                     crate::mac::find_key(c, s, |k, m| rows.iter().find(|r| r.0 == k).map(|r| r.1[m as usize].into()))
                 })
+                .map(|(keys, _)| keys)
             };
             assert_eq!(press("cmd+c").unwrap(), [Key::Meta, Key::Other(8)], "{name}");
             assert_eq!(press("cmd+shift+s").unwrap(), [Key::Meta, Key::Shift, Key::Other(1)], "{name}");
@@ -205,8 +218,8 @@ mod tests {
                 assert!(press(c).unwrap_err().contains("латинские"), "{name}: {c}");
             }
             if name == "ABC" {
-                assert!(takes_screenshot(&press("cmd+#").unwrap()), "снимок экрана под другим именем");
-                assert!(!takes_screenshot(&press("cmd+3").unwrap()));
+                assert!(press("cmd+#").unwrap_err().contains("на всю систему"), "снимок экрана под другим именем");
+                assert_eq!(press("cmd+3").unwrap(), [Key::Meta, Key::Other(20)]);
             }
         }
     }
