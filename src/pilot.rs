@@ -85,7 +85,7 @@ fn geo(w: &Window) -> Result<Geo, String> {
 /// печатает распознанный текст — запускать на тестовых окнах).
 pub fn ocr_window(id: u32, cfg: &Config) -> Result<String, String> {
     let w = find(id)?;
-    let img = w.capture_image().map_err(|e| format!("не удалось снять окно: {e}"))?;
+    let img = shoot(&w)?;
     let t0 = std::time::Instant::now();
     let text = crate::ocr::recognize(&img)?;
     let ms = t0.elapsed().as_millis();
@@ -106,6 +106,36 @@ pub fn app_name(w: &Window) -> String {
     raw
 }
 
+/// Снимок окна в пикселях.
+fn shoot(w: &Window) -> Result<RgbaImage, String> {
+    #[cfg(target_os = "macos")]
+    if crate::mac_shot::available() {
+        return crate::mac_shot::window(w.id().map_err(es)?).map_err(|e| format!("не удалось снять окно: {e}"));
+    }
+    w.capture_image().map_err(|e| format!("не удалось снять окно: {e}"))
+}
+
+/// Снимок и рамка окна - об одном размере? Масштаб (Retina) любой, но одинаковый по ширине и высоте.
+/// Нет - окно меняли во время снимка, и нажатия по такому снимку попали бы мимо.
+#[cfg(any(target_os = "macos", test))]
+fn same_shape(img: (u32, u32), g: &Geo) -> bool {
+    let (w, h) = (g.w.max(1) as f64, g.h.max(1) as f64);
+    let scale = img.0 as f64 / w;
+    (img.1 as f64 - h * scale).abs() <= 2.0 * scale.max(1.0)
+}
+
+/// Точка окна под серединой пикселя снимка. Всегда внутри окна: на Retina снимок маленького окна
+/// больше самого окна, и простое округление крайнего пикселя уходило за край.
+fn to_point(px: f64, sent: u32, size: u32) -> i32 {
+    let p = (px + 0.5) * size as f64 / sent.max(1) as f64;
+    (p.floor() as i32).clamp(0, (size as i32 - 1).max(0))
+}
+
+/// Обратно: пиксель снимка над серединой точки окна.
+fn to_pixel(p: i32, sent: u32, size: u32) -> i32 {
+    ((p as f64 + 0.5) * sent as f64 / size.max(1) as f64).floor() as i32
+}
+
 fn find(id: u32) -> Result<Window, String> {
     Window::all()
         .map_err(|e| format!("не удалось получить список окон: {e}"))?
@@ -121,6 +151,12 @@ pub fn fit(w: u32, h: u32, long_edge: u32, max_px: u32) -> (u32, u32) {
         .min(long_edge as f64 / wf.max(hf))
         .min((max_px as f64 / (wf * hf)).sqrt());
     (((wf * s).round() as u32).max(1), ((hf * s).round() as u32).max(1))
+}
+
+#[cfg(target_os = "macos")]
+fn frame_title(w: &Window) -> Result<(crate::mac::Frame, String), String> {
+    let g = geo(w)?;
+    Ok(((g.x, g.y, g.w, g.h), w.title().unwrap_or_default()))
 }
 
 fn png(img: RgbaImage) -> Result<Vec<u8>, String> {
@@ -343,7 +379,7 @@ impl Pilot {
             return Ok(());
         }
         let g = geo(w)?;
-        let img = w.capture_image().map_err(|e| format!("не удалось снять окно: {e}"))?;
+        let img = shoot(&w)?;
         let lines = match crate::ocr::recognize_lines(&img) {
             Ok(l) => l,
             Err(e) => return blocklist_blind(&e),
@@ -372,7 +408,7 @@ impl Pilot {
         if self.cfg.blocked_targets.is_empty() {
             return Ok(());
         }
-        let img = w.capture_image().map_err(|e| format!("не удалось снять окно: {e}"))?;
+        let img = shoot(&w)?;
         let lines = match crate::ocr::recognize_lines(&img) {
             Ok(l) => l,
             Err(e) => return blocklist_blind(&e),
@@ -429,11 +465,15 @@ impl Pilot {
     pub fn screenshot(&mut self) -> R {
         let w = self.live()?;
         if w.is_minimized().unwrap_or(false) {
-            platform::bring_to_front(self.tid());
+            self.raise(&w);
             std::thread::sleep(Duration::from_millis(300));
         }
         let g = geo(&w)?;
-        let img = w.capture_image().map_err(|e| format!("не удалось снять окно: {e}"))?;
+        let img = shoot(&w)?;
+        #[cfg(target_os = "macos")]
+        if !same_shape(img.dimensions(), &g) {
+            return Err("размер окна менялся во время снимка - сделайте screenshot ещё раз".into());
+        }
         let (sw, sh) = fit(img.width(), img.height(), self.cfg.max_long_edge, self.cfg.max_pixels);
         let small = if (sw, sh) == (img.width(), img.height()) {
             img
@@ -458,7 +498,7 @@ impl Pilot {
             Some(s) => (s.sent_w as f64, s.sent_h as f64),
             None => return Err("сначала сделайте screenshot".into()),
         };
-        let img = w.capture_image().map_err(|e| format!("не удалось снять окно: {e}"))?;
+        let img = shoot(&w)?;
         let (fx, fy) = (img.width() as f64 / sent_w, img.height() as f64 / sent_h);
         let x0 = (r[0].min(r[2]).max(0.0) * fx) as u32;
         let y0 = (r[1].min(r[3]).max(0.0) * fy) as u32;
@@ -495,8 +535,8 @@ impl Pilot {
         if x < 0.0 || y < 0.0 || x >= s.sent_w as f64 || y >= s.sent_h as f64 {
             return Err(format!("точка ({x}, {y}) вне снимка {}x{}", s.sent_w, s.sent_h));
         }
-        let sx = g.x + (x * g.w as f64 / s.sent_w as f64).round() as i32;
-        let sy = g.y + (y * g.h as f64 / s.sent_h as f64).round() as i32;
+        let sx = g.x + to_point(x, s.sent_w, g.w);
+        let sy = g.y + to_point(y, s.sent_h, g.h);
         if sx.abs() <= killswitch::CORNER + 1 && sy.abs() <= killswitch::CORNER + 1 {
             return Err("точка совпадает с углом-стопом экрана".into());
         }
@@ -559,20 +599,16 @@ impl Pilot {
         #[cfg(target_os = "macos")]
         {
             let pid = self.target.as_ref().map(|t| t.pid).unwrap_or(0);
-            let key = |w: &Window| -> Result<_, String> {
-                let g = geo(w)?;
-                Ok(((g.x, g.y, g.w, g.h), w.title().unwrap_or_default()))
-            };
             let mut siblings = vec![];
             for o in Window::all().map_err(es)? {
                 if o.id().ok() != Some(self.tid()) && o.pid().ok() == Some(pid) {
                     // Окно могло закрыться, пока перебираем список.
-                    if let Ok(k) = key(&o) {
+                    if let Ok(k) = frame_title(&o) {
                         siblings.push(k);
                     }
                 }
             }
-            crate::mac::focused_here(&crate::mac::focus(pid), &key(w)?, &siblings)
+            crate::mac::focused_here(&crate::mac::focus(pid), &frame_title(w)?, &siblings)
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -580,16 +616,40 @@ impl Pilot {
         }
     }
 
+    /// Вывести выбранное окно вперёд. Получилось ли, проверяет вызывающий.
+    fn raise(&self, _w: &Window) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            let pid = self.target.as_ref().map(|t| t.pid).unwrap_or(0);
+            if self.stop.check().is_err() || !frame_title(_w).is_ok_and(|k| crate::mac::raise(pid, &k)) {
+                return false;
+            }
+            // Программа выходит вперёд не сразу.
+            let end = std::time::Instant::now() + Duration::from_millis(800);
+            while std::time::Instant::now() < end && self.stop.check().is_ok() {
+                if self.focused(_w).unwrap_or(false) {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            false
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            platform::bring_to_front(self.tid())
+        }
+    }
+
     fn front_for_mouse(&self, w: &Window) {
         if !self.focused(w).unwrap_or(false) {
-            platform::bring_to_front(self.tid());
+            self.raise(w);
             std::thread::sleep(Duration::from_millis(120));
         }
     }
 
     fn ensure_keyboard(&mut self, w: &Window) -> Result<(), String> {
         if !self.focused(w)? {
-            platform::bring_to_front(self.tid());
+            self.raise(w);
             std::thread::sleep(Duration::from_millis(150));
         }
         self.keyboard_here(w)
@@ -818,8 +878,8 @@ impl Pilot {
         if !g.contains(cx, cy) {
             return Ok(Out::Text("Курсор вне выбранного окна.".into()));
         }
-        let x = ((cx - g.x) as f64 * s.sent_w as f64 / g.w as f64).round();
-        let y = ((cy - g.y) as f64 * s.sent_h as f64 / g.h as f64).round();
+        let x = to_pixel(cx - g.x, s.sent_w, g.w);
+        let y = to_pixel(cy - g.y, s.sent_h, g.h);
         Ok(Out::Text(format!("X={x}, Y={y}")))
     }
 
@@ -974,8 +1034,10 @@ impl Pilot {
 
     pub fn focus_window(&mut self) -> R {
         let w = self.live()?;
-        if platform::bring_to_front(self.tid()) || self.focused(&w).unwrap_or(false) {
+        if self.raise(&w) || self.focused(&w).unwrap_or(false) {
             Ok(Out::Text("Окно на переднем плане.".into()))
+        } else if cfg!(target_os = "macos") {
+            Err("не удалось вывести окно вперёд - попросите человека открыть его".into())
         } else {
             Ok(Out::Text("На этой ОС окно активируется кликом по нему (left_click внутри окна).".into()))
         }
@@ -993,6 +1055,29 @@ mod tests {
         assert!(w <= 1568 && (w * h) <= 1_160_000);
         let (w, h) = fit(2880, 1800, 1568, 1_150_000); // Retina 2x
         assert!(w <= 1568 && h < 1000);
+    }
+
+    #[test]
+    fn click_lands_inside_window() {
+        // Retina: окно 500 точек, снимок 1000 пикселей.
+        assert_eq!((to_point(0.0, 1000, 500), to_point(999.0, 1000, 500)), (0, 499));
+        assert_eq!((to_point(300.0, 1000, 500), to_point(301.0, 1000, 500)), (150, 150));
+        // Большое окно, снимок уменьшен; обычный экран - точка в точку.
+        assert_eq!(to_point(1567.0, 1568, 2560), 2559);
+        assert_eq!(to_point(123.0, 800, 800), 123);
+        for (sent, size) in [(1000, 500), (1568, 1512), (800, 800), (1200, 641)] {
+            for p in 0..size as i32 {
+                assert_eq!(to_point(to_pixel(p, sent, size) as f64, sent, size), p, "{p} из {sent}/{size}");
+            }
+        }
+    }
+
+    #[test]
+    fn shot_of_resized_window_refused() {
+        let g = Geo { x: -1440, y: 0, w: 600, h: 400 };
+        assert!(same_shape((1200, 800), &g) && same_shape((600, 400), &g) && same_shape((1201, 799), &g));
+        assert!(!same_shape((1200, 860), &g), "окно стало выше");
+        assert!(!same_shape((1400, 800), &g), "окно стало шире");
     }
 
     #[test]

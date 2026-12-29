@@ -13,6 +13,10 @@ pub fn combo(text: &str) -> Result<(Vec<Key>, bool), String> {
     }
     #[cfg(target_os = "macos")]
     let keys = resolve(keys, crate::mac::layout_key)?;
+    #[cfg(target_os = "macos")]
+    if takes_screenshot(&keys) {
+        return Err(format!("сочетание «{text}» действует на всю систему, а не на выбранное окно, - оно отклонено"));
+    }
     Ok((keys, enter))
 }
 
@@ -23,7 +27,7 @@ fn acts_like_enter(keys: &[Key]) -> bool {
 }
 
 /// Сочетания macOS, которые открывают Spotlight, переключают программы и рабочие столы,
-/// снимают экран или блокируют Mac.
+/// снимают экран, блокируют Mac, завершают сеанс или включают VoiceOver.
 #[cfg(target_os = "macos")]
 fn leaves_window(keys: &[Key]) -> bool {
     let has = |k: Key| keys.contains(&k);
@@ -32,8 +36,21 @@ fn leaves_window(keys: &[Key]) -> bool {
     (has(Key::Meta) && any(&[Key::Space, Key::Tab]))
         || (has(Key::Meta) && has(Key::Alt) && has(Key::Escape))
         || (has(Key::Meta) && has(Key::Shift) && any(&digits))
-        || (has(Key::Meta) && has(Key::Control) && has(Key::Unicode('q')))
+        || (has(Key::Meta) && (has(Key::Control) || has(Key::Shift)) && has(Key::Unicode('q')))
+        || (has(Key::Meta) && has(Key::Alt) && has(Key::Unicode('d')))
+        || (has(Key::Meta) && has(Key::F5))
+        || has(Key::F11)
+        || (has(Key::Control) && any(&[Key::F1, Key::F2, Key::F3, Key::F4, Key::F5, Key::F6, Key::F7, Key::F8]))
         || (has(Key::Control) && any(&[Key::Space, Key::UpArrow, Key::DownArrow, Key::LeftArrow, Key::RightArrow]))
+}
+
+/// Снимок экрана macOS узнаёт по клавише, а не по символу: cmd+# - это та же Cmd+Shift+3.
+#[cfg(target_os = "macos")]
+fn takes_screenshot(keys: &[Key]) -> bool {
+    const DIGITS_3_TO_6: [u32; 4] = [20, 21, 23, 22];
+    keys.contains(&Key::Meta)
+        && keys.contains(&Key::Shift)
+        && keys.iter().any(|k| matches!(k, Key::Other(c) if DIGITS_3_TO_6.contains(c)))
 }
 
 pub fn parse_combo(text: &str) -> Result<Vec<Key>, String> {
@@ -57,6 +74,9 @@ fn resolve(keys: Vec<Key>, find: impl Fn(char, bool) -> Option<crate::mac::Hit>)
             continue;
         };
         let hit = find(c, shortcut).ok_or_else(|| {
+            if shortcut && !c.is_ascii() {
+                return format!("в сочетаниях с cmd и ctrl нужны латинские буквы, а не «{c}» - ничего не нажато");
+            }
             format!("клавиши «{c}» нет в текущей раскладке, ничего не нажато. Чтобы ввести текст, используйте type")
         })?;
         if hit.shift && !out.contains(&Key::Shift) {
@@ -164,6 +184,33 @@ mod tests {
         assert_eq!(resolve(vec![Key::Return], find).unwrap(), vec![Key::Return]);
     }
 
+    /// Что дают настоящие раскладки macOS с Command (снято с Mac) и что уходит в нажатие.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn shortcuts_in_every_layout() {
+        // 1 - с Command, 2 - с Shift, 0 - просто клавиша.
+        type Row = (u16, [&'static str; 3]);
+        const LATIN: [Row; 4] = [(1, ["s", "s", "S"]), (8, ["c", "c", "C"]), (12, ["q", "q", "Q"]), (20, ["3", "3", "#"])];
+        const RUSSIAN: [Row; 4] = [(1, ["ы", "s", "Ы"]), (8, ["с", "c", "С"]), (12, ["й", "q", "Й"]), (20, ["3", "3", "№"])];
+        const KAZAKH: [Row; 4] = [(1, ["ы", "s", "Ы"]), (8, ["с", "c", "С"]), (12, ["й", "q", "Й"]), (19, ["ә", "2", "Ә"])];
+        for (name, rows) in [("ABC", LATIN), ("Русская", RUSSIAN), ("Казахская", KAZAKH)] {
+            let press = |text: &str| {
+                resolve(parse_combo(text).unwrap(), |c, s| {
+                    crate::mac::find_key(c, s, |k, m| rows.iter().find(|r| r.0 == k).map(|r| r.1[m as usize].into()))
+                })
+            };
+            assert_eq!(press("cmd+c").unwrap(), [Key::Meta, Key::Other(8)], "{name}");
+            assert_eq!(press("cmd+shift+s").unwrap(), [Key::Meta, Key::Shift, Key::Other(1)], "{name}");
+            for c in ["cmd+й", "ctrl+cmd+й", "cmd+ә", "ctrl+с"] {
+                assert!(press(c).unwrap_err().contains("латинские"), "{name}: {c}");
+            }
+            if name == "ABC" {
+                assert!(takes_screenshot(&press("cmd+#").unwrap()), "снимок экрана под другим именем");
+                assert!(!takes_screenshot(&press("cmd+3").unwrap()));
+            }
+        }
+    }
+
     #[test]
     fn enter_in_disguise() {
         for c in ["Return", "kp_enter", "space", "ctrl+m", "ctrl+J", "shift+space"] {
@@ -179,10 +226,11 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn system_wide_combos_refused() {
-        for c in ["cmd+space", "cmd+tab", "cmd+shift+4", "ctrl+left", "cmd+alt+esc", "ctrl+cmd+q"] {
+        for c in ["cmd+space", "cmd+tab", "cmd+shift+4", "ctrl+left", "cmd+alt+esc", "ctrl+cmd+q",
+            "cmd+shift+q", "cmd+alt+shift+q", "cmd+alt+d", "cmd+F5", "F11", "ctrl+F2"] {
             assert!(combo(c).unwrap_err().contains("на всю систему"), "{c}");
         }
-        for c in ["cmd+s", "cmd+left", "alt+left", "shift+tab"] {
+        for c in ["cmd+s", "cmd+left", "alt+left", "shift+tab", "cmd+q", "cmd+d", "F5", "cmd+shift+z"] {
             assert!(!leaves_window(&parse_combo(c).unwrap()), "{c}");
         }
     }

@@ -10,6 +10,8 @@ mod keys;
 mod killswitch;
 #[cfg(target_os = "macos")]
 mod mac;
+#[cfg(target_os = "macos")]
+mod mac_shot;
 mod pilot;
 mod platform;
 mod ocr;

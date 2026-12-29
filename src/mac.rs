@@ -33,6 +33,8 @@ extern "C" {
     fn AXIsProcessTrusted() -> u8;
     fn AXUIElementCreateApplication(pid: i32) -> CFTypeRef;
     fn AXUIElementCopyAttributeValue(el: CFTypeRef, attr: CFTypeRef, out: *mut CFTypeRef) -> i32;
+    fn AXUIElementSetAttributeValue(el: CFTypeRef, attr: CFTypeRef, v: CFTypeRef) -> i32;
+    fn AXUIElementPerformAction(el: CFTypeRef, action: CFTypeRef) -> i32;
     fn AXUIElementSetMessagingTimeout(el: CFTypeRef, secs: f32) -> i32;
     fn AXUIElementGetTypeID() -> usize;
     fn AXValueGetTypeID() -> usize;
@@ -52,6 +54,11 @@ extern "C" {
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
     static kCFRunLoopDefaultMode: CFTypeRef;
+    static kCFBooleanTrue: CFTypeRef;
+    fn CFRetain(v: CFTypeRef) -> CFTypeRef;
+    fn CFArrayGetTypeID() -> usize;
+    fn CFArrayGetCount(a: CFTypeRef) -> isize;
+    fn CFArrayGetValueAtIndex(a: CFTypeRef, i: isize) -> CFTypeRef;
     fn CFRunLoopRunInMode(mode: CFTypeRef, secs: f64, one: u8) -> i32;
     fn CFEqual(a: CFTypeRef, b: CFTypeRef) -> u8;
     fn CFRelease(v: CFTypeRef);
@@ -293,6 +300,68 @@ pub struct Focus {
     pub secure_input: bool,
 }
 
+/// Рамка и название окна.
+fn frame_title(w: &Cf) -> Option<(Frame, String)> {
+    let (p, s) = (pair(attr(w, "AXPosition"), 1)?, pair(attr(w, "AXSize"), 2)?);
+    let title = match attr(w, "AXTitle") {
+        Attr::Value(v) => string(&v).unwrap_or_default(),
+        _ => String::new(),
+    };
+    Some(((p.x as i32, p.y as i32, s.x as u32, s.y as u32), title))
+}
+
+// ---------- вывод окна вперёд ----------
+
+/// Вывести вперёд именно это окно приложения. false - окно не найдено однозначно, приложение не
+/// ответило или человек сейчас вводит пароль в другом месте.
+pub fn raise(pid: u32, target: &(Frame, String)) -> bool {
+    if !may_raise(unsafe { IsSecureEventInputEnabled() } != 0) {
+        return false;
+    }
+    let app = unsafe { AXUIElementCreateApplication(pid as i32) };
+    if app.is_null() {
+        return false;
+    }
+    let app = Cf(app);
+    unsafe { AXUIElementSetMessagingTimeout(app.0, 1.0) };
+    let Attr::Value(list) = attr(&app, "AXWindows") else { return false };
+    if unsafe { CFGetTypeID(list.0) != CFArrayGetTypeID() } {
+        return false;
+    }
+    let windows: Vec<Cf> = (0..unsafe { CFArrayGetCount(list.0) })
+        .map(|i| Cf(unsafe { CFRetain(CFArrayGetValueAtIndex(list.0, i)) }))
+        .collect();
+    let known: Vec<_> = windows.iter().map(frame_title).collect();
+    let Some(i) = pick(&known, target) else { return false };
+    let name = |s: &str| NSString::from_str(s);
+    let (up, front) = (name("AXRaise"), name("AXFrontmost"));
+    unsafe {
+        // Сначала окно, потом программа: иначе на миг вперёд вышло бы другое её окно.
+        AXUIElementPerformAction(windows[i].0, Retained::as_ptr(&up).cast()) == 0
+            && AXUIElementSetAttributeValue(app.0, Retained::as_ptr(&front).cast(), kCFBooleanTrue) == 0
+    }
+}
+
+/// Включён защищённый ввод - человек набирает пароль. Перехватить у него клавиши нельзя: конец
+/// пароля попал бы в выбранное окно.
+fn may_raise(secure_input: bool) -> bool {
+    !secure_input
+}
+
+/// Какое из окон приложения - выбранное: по рамке, а если таких несколько - ещё и по названию.
+fn pick(windows: &[Option<(Frame, String)>], target: &(Frame, String)) -> Option<usize> {
+    let one = |title: bool| {
+        let mut it = windows.iter().enumerate().filter(|(_, w)| {
+            w.as_ref().is_some_and(|w| same(w.0, target.0) && (!title || w.1 == target.1))
+        });
+        match (it.next(), it.next()) {
+            (Some((i, _)), None) => Some(i),
+            _ => None,
+        }
+    };
+    one(false).or_else(|| one(true))
+}
+
 pub fn focus(pid: u32) -> Focus {
     let mut f = Focus { secure_input: unsafe { IsSecureEventInputEnabled() } != 0, ..Focus::default() };
     let app = unsafe { AXUIElementCreateApplication(pid as i32) };
@@ -307,13 +376,7 @@ pub fn focus(pid: u32) -> Focus {
         }
     }
     if let Some(w) = element(attr(&app, "AXFocusedWindow")) {
-        if let (Some(p), Some(s)) = (pair(attr(&w, "AXPosition"), 1), pair(attr(&w, "AXSize"), 2)) {
-            let title = match attr(&w, "AXTitle") {
-                Attr::Value(v) => string(&v).unwrap_or_default(),
-                _ => String::new(),
-            };
-            f.window = Some(((p.x as i32, p.y as i32, s.x as u32, s.y as u32), title));
-        }
+        f.window = frame_title(&w);
     }
     if let Some(el) = element(attr(&app, "AXFocusedUIElement")) {
         let sys = unsafe { AXUIElementCreateSystemWide() };
@@ -427,6 +490,10 @@ pub fn find_key(c: char, shortcut: bool, tr: impl Fn(u16, u32) -> Option<String>
     if shortcut {
         if let Some(k) = find(1) {
             return Some(hit(k, false));
+        }
+        // «й» с Command - это клавиша Q, то есть «Завершить». Букву, которой в сочетаниях нет, не подменяем.
+        if !c.is_ascii() {
+            return None;
         }
     }
     find(0).map(|k| hit(k, false)).or_else(|| find(2).map(|k| hit(k, true)))
@@ -568,6 +635,19 @@ mod tests {
     }
 
     #[test]
+    fn raises_only_the_chosen_window() {
+        let other = (600, 300, 500, 300);
+        let w = |f: Frame, t: &str| Some((f, t.to_string()));
+        let me = (DOC, "a.txt".to_string());
+        assert_eq!(pick(&[w(other, "a.txt"), None, w(DOC, "a.txt - изменён")], &me), Some(2));
+        assert_eq!(pick(&[w(DOC, "b.txt"), w(DOC, "a.txt")], &me), Some(1), "друг над другом - по названию");
+        assert_eq!(pick(&[w(DOC, "a.txt"), w(DOC, "a.txt")], &me), None, "не различить - не гадаем");
+        assert_eq!(pick(&[w(other, "a.txt"), None], &me), None);
+        assert!(!may_raise(true), "человек вводит пароль");
+        assert!(may_raise(false));
+    }
+
+    #[test]
     fn layout_lookup() {
         assert_eq!(find_key('s', true, russian), Some(Hit { code: 1, shift: false }));
         assert_eq!(find_key('ы', false, russian), Some(Hit { code: 1, shift: false }));
@@ -575,6 +655,7 @@ mod tests {
         // Без Command клавиша «s» напечатала бы «ы».
         assert_eq!(find_key('s', false, russian), None);
         assert_eq!(find_key('ә', false, russian), None);
+        assert_eq!(find_key('ы', true, russian), None, "cmd+ы не должно стать cmd+s");
     }
 
     #[test]

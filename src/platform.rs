@@ -287,16 +287,17 @@ pub fn paste_text(text: &str) -> Result<bool, String> {
 }
 
 #[cfg(not(windows))]
+#[cfg(not(target_os = "macos"))] // на macOS - mac::raise и mac::not_password
 mod imp {
     pub fn bring_to_front(_id: u32) -> bool {
         false
     }
-    #[cfg(not(target_os = "macos"))] // на macOS — mac::not_password
     pub fn focus_in_password_field(_id: u32) -> bool {
         false
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 pub use imp::bring_to_front;
 #[cfg(not(target_os = "macos"))]
 pub use imp::focus_in_password_field;
