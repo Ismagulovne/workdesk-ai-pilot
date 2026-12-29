@@ -56,6 +56,18 @@ pub struct Pilot {
     held: Option<(i32, i32)>,
     /// Модификаторы, зажатые на время действия мышью.
     mods: Vec<Key>,
+    /// Последнее распознавание текста: отпечаток снимка и строки. Снимок делается перед каждой
+    /// проверкой заново; распознаётся заново, только если окно изменилось.
+    ocr_memo: Option<(u64, Vec<crate::ocr::Line>)>,
+}
+
+/// Отпечаток снимка: размер и все пиксели.
+fn fingerprint(img: &RgbaImage) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    img.dimensions().hash(&mut h);
+    img.as_raw().hash(&mut h);
+    h.finish()
 }
 
 /// Процесс завершается или окно освобождено — кнопка не должна остаться нажатой.
@@ -290,7 +302,7 @@ fn drag_cancelled(e: &str) -> String {
 
 impl Pilot {
     pub fn new(cfg: Config, stop: Arc<Stop>) -> Self {
-        Pilot { cfg, stop, enigo: None, target: None, shot: None, held: None, mods: vec![] }
+        Pilot { cfg, stop, enigo: None, target: None, shot: None, held: None, mods: vec![], ocr_memo: None }
     }
 
     /// Отпустить нажатую нами левую кнопку в точке нажатия (если её уже не отпустил поток стопа).
@@ -482,7 +494,7 @@ impl Pilot {
             return Ok(());
         }
         let (g, img) = framed(w)?;
-        let lines = match crate::ocr::recognize_lines(&img) {
+        let lines = match self.lines(&img) {
             Ok(l) => l,
             Err(e) => return blocklist_blind(&e),
         };
@@ -524,7 +536,7 @@ impl Pilot {
             return Ok(false);
         }
         let img = shoot(w)?;
-        let lines = match crate::ocr::recognize_lines(&img) {
+        let lines = match self.lines(&img) {
             Ok(l) => l,
             Err(e) => return blocklist_blind(&e).map(|_| false),
         };
@@ -533,6 +545,19 @@ impl Pilot {
             Some(blocked) => self.ask_override(&blocked, "нажать Enter, пробел или Tab").map(|_| true),
             None => Ok(false),
         }
+    }
+
+    /// Строки текста на снимке; тот же снимок, что в прошлый раз, - без нового распознавания.
+    fn lines(&mut self, img: &RgbaImage) -> Result<Vec<crate::ocr::Line>, String> {
+        let fp = fingerprint(img);
+        if let Some((f, l)) = &self.ocr_memo {
+            if *f == fp {
+                return Ok(l.clone());
+            }
+        }
+        let l = crate::ocr::recognize_lines(img)?;
+        self.ocr_memo = Some((fp, l.clone()));
+        Ok(l)
     }
 
     fn ask_override(&mut self, blocked: &str, what: &str) -> Result<(), String> {
@@ -1334,6 +1359,16 @@ mod tests {
         assert!(!trust_verdict(&list, Some("com.evil.Notes"), || true), "чужой пакет с тем же именем");
         assert!(!trust_verdict(&list, None, || true), "пакет не узнали");
         assert!(!trust_verdict(&["Notes".to_string()], Some("com.apple.Notes"), || true), "имя программы не годится");
+    }
+
+    #[test]
+    fn same_window_same_fingerprint() {
+        let a = RgbaImage::from_pixel(40, 30, image::Rgba([1, 2, 3, 255]));
+        let mut b = a.clone();
+        assert_eq!(fingerprint(&a), fingerprint(&b));
+        b.put_pixel(39, 29, image::Rgba([1, 2, 4, 255]));
+        assert_ne!(fingerprint(&a), fingerprint(&b), "изменился один пиксель - распознать заново");
+        assert_ne!(fingerprint(&a), fingerprint(&RgbaImage::from_pixel(30, 40, image::Rgba([1, 2, 3, 255]))));
     }
 
     #[test]
