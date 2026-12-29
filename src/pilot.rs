@@ -249,6 +249,15 @@ fn scroll_zooms_screen(mods: &str) -> bool {
     mods.split('+').any(|m| matches!(m.trim().to_lowercase().as_str(), "ctrl" | "control" | "control_l" | "control_r"))
 }
 
+/// macOS: доверие только по идентификатору пакета из списка и действующей подписи.
+#[cfg(any(target_os = "macos", test))]
+fn trust_verdict(trusted: &[String], bundle: Option<&str>, signed: impl FnOnce() -> bool) -> bool {
+    match bundle {
+        Some(b) if trusted.iter().any(|t| t.eq_ignore_ascii_case(b)) => signed(),
+        _ => false,
+    }
+}
+
 /// Где отпустить кнопку: в только что проверенной точке, а без неё - там, где нажимали.
 fn drop_point(verified: Option<(i32, i32)>, pressed: (i32, i32)) -> (i32, i32) {
     verified.unwrap_or(pressed)
@@ -344,7 +353,7 @@ impl Pilot {
         let title = w.title().unwrap_or_default();
         let pid = w.pid().map_err(es)?;
         policy::window_allowed(&self.cfg, &app, &title)?;
-        let trusted = self.cfg.trusted_apps.iter().any(|a| a.eq_ignore_ascii_case(&app));
+        let trusted = self.trusted(&app, pid);
         // После стопа — только новое «Да» человека, даже для доверенного приложения.
         if !trusted || self.stop.stopped() {
             let allowed = platform::confirm(
@@ -376,6 +385,21 @@ impl Pilot {
             return Ok(Out::Text(format!("Окно выбрано: {app} — «{title}». {}", crate::mac::NEED_ACCESS)));
         }
         Ok(Out::Text(format!("Окно выбрано: {app} — «{title}». Дальше: screenshot.")))
+    }
+
+    /// Можно ли выдать окно без вопроса. macOS: по идентификатору пакета и подписи Apple или
+    /// разработчика (имя программы подделать легко); не совпало - спрашиваем человека.
+    fn trusted(&self, app: &str, _pid: u32) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = app;
+            let bundle = crate::mac::bundle_id(_pid);
+            trust_verdict(&self.cfg.trusted_apps, bundle.as_deref(), || crate::mac::signed_by_known_developer(_pid))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.cfg.trusted_apps.iter().any(|a| a.eq_ignore_ascii_case(app))
+        }
     }
 
     /// Запреты, добавленные человеком после запуска, действуют сразу; испорченный файл — отказ.
@@ -1300,6 +1324,16 @@ mod tests {
             assert!(!near_corner(x, y, &screens, 4), "({x}, {y})");
         }
         assert!(near_corner(700, 400, &[], 4), "экраны неизвестны - отказ");
+    }
+
+    #[test]
+    fn mac_trust_needs_bundle_and_signature() {
+        let list = vec!["com.apple.Notes".to_string()];
+        assert!(trust_verdict(&list, Some("com.apple.Notes"), || true));
+        assert!(!trust_verdict(&list, Some("com.apple.Notes"), || false), "подпись не та - спросить человека");
+        assert!(!trust_verdict(&list, Some("com.evil.Notes"), || true), "чужой пакет с тем же именем");
+        assert!(!trust_verdict(&list, None, || true), "пакет не узнали");
+        assert!(!trust_verdict(&["Notes".to_string()], Some("com.apple.Notes"), || true), "имя программы не годится");
     }
 
     #[test]

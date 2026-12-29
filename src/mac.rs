@@ -69,6 +69,23 @@ extern "C" {
     fn CFBooleanGetValue(v: CFTypeRef) -> u8;
     fn CFDataGetBytePtr(v: CFTypeRef) -> *const c_void;
 }
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
+    static kCFTypeDictionaryKeyCallBacks: [usize; 6];
+    static kCFTypeDictionaryValueCallBacks: [usize; 5];
+    fn CFNumberCreate(alloc: CFTypeRef, kind: isize, value: *const c_void) -> CFTypeRef;
+    fn CFDictionaryCreate(
+        alloc: CFTypeRef, keys: *const CFTypeRef, values: *const CFTypeRef, n: isize,
+        key_cb: *const c_void, value_cb: *const c_void,
+    ) -> CFTypeRef;
+}
+#[link(name = "Security", kind = "framework")]
+extern "C" {
+    static kSecGuestAttributePid: CFTypeRef;
+    fn SecCodeCopyGuestWithAttributes(host: CFTypeRef, attrs: CFTypeRef, flags: u32, guest: *mut CFTypeRef) -> i32;
+    fn SecRequirementCreateWithString(text: CFTypeRef, flags: u32, req: *mut CFTypeRef) -> i32;
+    fn SecCodeCheckValidity(code: CFTypeRef, flags: u32, req: CFTypeRef) -> i32;
+}
 #[link(name = "Carbon", kind = "framework")]
 extern "C" {
     static kTISPropertyUnicodeKeyLayoutData: CFTypeRef;
@@ -87,6 +104,50 @@ struct Cf(CFTypeRef);
 impl Drop for Cf {
     fn drop(&mut self) {
         unsafe { CFRelease(self.0) }
+    }
+}
+
+// ---------- доверенные приложения ----------
+
+/// Идентификатор пакета программы (например, com.apple.Notes). Имя окна и программы подделать
+/// легко, идентификатор - вместе с подписью.
+pub fn bundle_id(pid: u32) -> Option<String> {
+    let app = objc2_app_kit::NSRunningApplication::runningApplicationWithProcessIdentifier(pid as i32)?;
+    Some(app.bundleIdentifier()?.to_string())
+}
+
+/// Запущенная программа подписана Apple или разработчиком с сертификатом Apple (App Store,
+/// Developer ID) и подпись цела. Самоподписанные (ad-hoc) не проходят. Не удалось проверить - нет.
+pub fn signed_by_known_developer(pid: u32) -> bool {
+    unsafe {
+        let n = pid as i32;
+        let num = CFNumberCreate(null(), 3 /* kCFNumberSInt32Type */, (&n as *const i32).cast());
+        if num.is_null() {
+            return false;
+        }
+        let num = Cf(num);
+        let (keys, vals) = ([kSecGuestAttributePid], [num.0]);
+        let attrs = CFDictionaryCreate(
+            null(), keys.as_ptr(), vals.as_ptr(), 1,
+            std::ptr::addr_of!(kCFTypeDictionaryKeyCallBacks).cast(),
+            std::ptr::addr_of!(kCFTypeDictionaryValueCallBacks).cast(),
+        );
+        if attrs.is_null() {
+            return false;
+        }
+        let attrs = Cf(attrs);
+        let mut code: CFTypeRef = null();
+        if SecCodeCopyGuestWithAttributes(null(), attrs.0, 0, &mut code) != 0 || code.is_null() {
+            return false;
+        }
+        let code = Cf(code);
+        let text = NSString::from_str("anchor apple generic"); // NSString и CFString - один объект
+        let mut req: CFTypeRef = null();
+        if SecRequirementCreateWithString(Retained::as_ptr(&text).cast(), 0, &mut req) != 0 || req.is_null() {
+            return false;
+        }
+        let req = Cf(req);
+        SecCodeCheckValidity(code.0, 0, req.0) == 0
     }
 }
 
