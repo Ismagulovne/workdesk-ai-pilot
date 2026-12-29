@@ -2,20 +2,22 @@
 
 use enigo::Key;
 
-/// Клавиши для нажатия в текущей раскладке.
-pub fn combo(text: &str) -> Result<Vec<Key>, String> {
+/// Клавиши для нажатия в текущей раскладке и признак `acts_like_enter`. Признак считается до
+/// перевода в коды клавиш: по коду букву уже не узнать.
+pub fn combo(text: &str) -> Result<(Vec<Key>, bool), String> {
     let keys = parse_combo(text)?;
+    let enter = acts_like_enter(&keys);
     #[cfg(target_os = "macos")]
     if leaves_window(&keys) {
         return Err(format!("сочетание «{text}» действует на всю систему, а не на выбранное окно, — оно отклонено"));
     }
     #[cfg(target_os = "macos")]
     let keys = resolve(keys, crate::mac::layout_key)?;
-    Ok(keys)
+    Ok((keys, enter))
 }
 
 /// Нажмёт ли сочетание кнопку, на которой стоит фокус: Enter, пробел, Ctrl+M и Ctrl+J.
-pub fn acts_like_enter(keys: &[Key]) -> bool {
+fn acts_like_enter(keys: &[Key]) -> bool {
     let ctrl = keys.contains(&Key::Control);
     keys.iter().any(|k| matches!(k, Key::Return | Key::Space) || (ctrl && (*k == char_key('m') || *k == char_key('j'))))
 }

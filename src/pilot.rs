@@ -295,18 +295,23 @@ impl Pilot {
 
     /// Проверки перед каждым действием: стоп, окно на месте, тот же процесс, не запрещено.
     fn live(&mut self) -> Result<Window, String> {
-        if let Err(e) = self.stop.check_start() {
+        let r = self.live_window();
+        if r.is_err() {
+            // Окно закрылось, запрещено или нажат стоп — зажатой кнопка остаться не должна.
             self.release_button();
+        }
+        r
+    }
+
+    fn live_window(&mut self) -> Result<Window, String> {
+        if let Err(e) = self.stop.check_start() {
             if self.stop.stopped() {
                 self.target = None;
                 self.shot = None;
             }
             return Err(e);
         }
-        if let Err(e) = self.refresh_bans() {
-            self.release_button();
-            return Err(e);
-        }
+        self.refresh_bans()?;
         let t = self
             .target
             .clone()
@@ -608,7 +613,7 @@ impl Pilot {
     }
 
     fn with_mods(&mut self, mods: &str, f: impl FnOnce(&mut Self) -> Result<(), String>) -> Result<(), String> {
-        let mods: Vec<Key> = if mods.trim().is_empty() { vec![] } else { keys::combo(mods)? };
+        let mods: Vec<Key> = if mods.trim().is_empty() { vec![] } else { keys::combo(mods)?.0 };
         if let Some(k) = mods.iter().find(|k| !keys::is_modifier(k)) {
             return Err(format!("в text для мыши допускаются только модификаторы, получено {k:?}"));
         }
@@ -708,7 +713,10 @@ impl Pilot {
         self.stop.set_held();
         let r = self.button(Button::Left, true, x, y, 1).and_then(|_| self.stop.check());
         if r.is_err() {
-            self.release_button();
+            // Без оглядки на отметку: поток стопа мог «отпустить» кнопку ещё до нажатия.
+            self.held = None;
+            self.stop.take_held();
+            let _ = self.button(Button::Left, false, x, y, 1);
         }
         r
     }
@@ -727,9 +735,7 @@ impl Pilot {
             _ => Button::Left,
         };
         self.with_mods(mods, |p| {
-            if at.is_some() {
-                p.aim(&w, x, y)?;
-            }
+            p.aim(&w, x, y)?; // отвечая на вопрос, человек мог сдвинуть курсор
             for i in 1..=count {
                 p.ready(&w, x, y)?;
                 p.button(btn, true, x, y, i)?;
@@ -786,7 +792,7 @@ impl Pilot {
         let w = self.live()?; // после стопа здесь же отпускается зажатая кнопка
         let at = self.cursor_inside(&w).and_then(|(x, y)| {
             self.guard_click(&w, x, y)?;
-            self.ready(&w, x, y)?;
+            self.aim(&w, x, y)?; // отвечая на вопрос, человек мог сдвинуть курсор
             Ok((x, y))
         });
         match (down, at) {
@@ -906,12 +912,12 @@ impl Pilot {
     pub fn key(&mut self, combo: &str, repeat: f64) -> R {
         let w = self.live()?;
         self.ensure_keyboard(&w)?;
-        let ks = keys::combo(combo)?;
+        let (ks, enter) = keys::combo(combo)?;
         let n = (repeat.round() as i32).clamp(1, 100);
         for _ in 0..n {
             // Проверки — перед каждым нажатием: предыдущее могло открыть другое окно, список
             // с запретной целью или перевести фокус в поле пароля.
-            if keys::acts_like_enter(&ks) {
+            if enter {
                 self.guard_enter(&w)?;
             }
             self.keyboard_here(&w)?;
@@ -925,8 +931,8 @@ impl Pilot {
     pub fn hold_key(&mut self, combo: &str, secs: f64) -> R {
         let w = self.live()?;
         self.ensure_keyboard(&w)?;
-        let ks = keys::combo(combo)?;
-        if keys::acts_like_enter(&ks) {
+        let (ks, enter) = keys::combo(combo)?;
+        if enter {
             self.guard_enter(&w)?;
         }
         self.keyboard_here(&w)?;
