@@ -316,7 +316,7 @@ fn frame_title(w: &Cf) -> Option<(Frame, String)> {
 /// ответило или человек сейчас вводит пароль в другом месте.
 /// `go` - жив ли стоп: спрашиваем перед каждым действием, пока приложение отвечало, всё могло измениться.
 pub fn raise(pid: u32, target: &(Frame, String), go: &dyn Fn() -> bool) -> bool {
-    let go = || go() && may_take_keys(secure_input(), false);
+    let go = || go() && may_take_keys(secure_input(), || false);
     if !go() {
         return false;
     }
@@ -353,8 +353,9 @@ pub fn secure_input() -> bool {
 
 /// Можно ли вывести окно вперёд или нажать в нём мышью (это тоже выводит вперёд). Пока человек
 /// набирает пароль в другом месте - нельзя: конец пароля попал бы в выбранное окно.
-pub fn may_take_keys(secure_input: bool, already_here: bool) -> bool {
-    !secure_input || already_here
+/// `already_here` - медленный вопрос к приложению, без защищённого ввода его не задаём.
+pub fn may_take_keys(secure_input: bool, already_here: impl FnOnce() -> bool) -> bool {
+    !secure_input || already_here()
 }
 
 /// Не ждать зависшее приложение дольше секунды. Срок, заданный общему элементу, действует на все.
@@ -467,6 +468,13 @@ pub fn focused_here(f: &Focus, target: &(Frame, String), siblings: &[(Frame, Str
         (false, true) => Ok(false),
         _ => Err(FOCUS_UNKNOWN.into()),
     }
+}
+
+/// Впереди ли выбранное окно. Мягче `focused_here`: не все приложения сообщают, какое поле
+/// принимает клавиши, для мыши это и не нужно. Для ввода с клавиатуры не годится.
+pub fn in_front(f: Focus, target: &(Frame, String), siblings: &[(Frame, String)]) -> bool {
+    let f = Focus { owns_keys: f.owns_keys.or(Some(true)), ..f };
+    focused_here(&f, target, siblings).unwrap_or(false)
 }
 
 // ---------- раскладка ----------
@@ -632,6 +640,9 @@ mod tests {
         // Поверх открыт Spotlight: приложение впереди, но клавиши уходят не ему.
         assert_eq!(focused_here(&Focus { owns_keys: Some(false), ..text_area() }, &me, &[]), Ok(false));
         assert!(focused_here(&Focus { owns_keys: None, ..text_area() }, &me, &[]).is_err());
+        assert!(in_front(Focus { owns_keys: None, ..text_area() }, &me, &[]), "приложение не назвало поле ввода");
+        assert!(!in_front(Focus { owns_keys: Some(false), ..text_area() }, &me, &[]));
+        assert!(!in_front(Focus { frontmost: None, ..text_area() }, &me, &[]));
         assert!(focused_here(&Focus { window: None, ..text_area() }, &me, &[]).is_err());
     }
 
@@ -666,8 +677,9 @@ mod tests {
         assert_eq!(pick(&[w(DOC, "b.txt"), w(DOC, "a.txt")], &me), Some(1), "друг над другом - по названию");
         assert_eq!(pick(&[w(DOC, "a.txt"), w(DOC, "a.txt")], &me), None, "не различить - не гадаем");
         assert_eq!(pick(&[w(other, "a.txt"), None], &me), None);
-        assert!(!may_take_keys(true, false), "человек вводит пароль в другом окне");
-        assert!(may_take_keys(true, true) && may_take_keys(false, false));
+        assert!(!may_take_keys(true, || false), "человек вводит пароль в другом окне");
+        assert!(may_take_keys(true, || true));
+        assert!(may_take_keys(false, || panic!("лишний медленный вопрос перед кликом")));
     }
 
     #[test]

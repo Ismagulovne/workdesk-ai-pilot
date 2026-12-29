@@ -26,7 +26,7 @@ fn combo_in(text: &str, find: impl Fn(char, bool) -> Option<crate::mac::Hit>) ->
         return Err(refused());
     }
     let keys = resolve(keys, find)?;
-    if takes_screenshot(&keys) {
+    if reaches_others(&keys) {
         return Err(refused());
     }
     Ok((keys, enter))
@@ -57,13 +57,15 @@ fn leaves_window(keys: &[Key]) -> bool {
         || (has(Key::Control) && any(&[Key::Space, Key::UpArrow, Key::DownArrow, Key::LeftArrow, Key::RightArrow]))
 }
 
-/// Снимок экрана macOS узнаёт по клавише, а не по символу: cmd+# - это та же Cmd+Shift+3.
+/// Снимок экрана и переход к другому окну macOS узнаёт по клавише, а не по символу:
+/// cmd+# - это та же Cmd+Shift+3, а cmd+~ - та же Cmd+Shift+`.
 #[cfg(target_os = "macos")]
-fn takes_screenshot(keys: &[Key]) -> bool {
+fn reaches_others(keys: &[Key]) -> bool {
     const DIGITS_3_TO_6: [u32; 4] = [20, 21, 23, 22];
-    keys.contains(&Key::Meta)
-        && keys.contains(&Key::Shift)
-        && keys.iter().any(|k| matches!(k, Key::Other(c) if DIGITS_3_TO_6.contains(c)))
+    // Клавиша слева от единицы; на клавиатурах ISO она и соседка Shift меняются местами.
+    const NEXT_WINDOW: [u32; 2] = [50, 10];
+    let code = |list: &[u32]| keys.iter().any(|k| matches!(k, Key::Other(c) if list.contains(c)));
+    keys.contains(&Key::Meta) && (code(&NEXT_WINDOW) || (keys.contains(&Key::Shift) && code(&DIGITS_3_TO_6)))
 }
 
 pub fn parse_combo(text: &str) -> Result<Vec<Key>, String> {
@@ -203,10 +205,10 @@ mod tests {
     fn shortcuts_in_every_layout() {
         // 1 - с Command, 2 - с Shift, 0 - просто клавиша.
         type Row = (u16, [&'static str; 3]);
-        const LATIN: [Row; 4] = [(1, ["s", "s", "S"]), (8, ["c", "c", "C"]), (12, ["q", "q", "Q"]), (20, ["3", "3", "#"])];
+        const LATIN: [Row; 5] = [(50, ["`", "`", "~"]), (1, ["s", "s", "S"]), (8, ["c", "c", "C"]), (12, ["q", "q", "Q"]), (20, ["3", "3", "#"])];
         const RUSSIAN: [Row; 4] = [(1, ["ы", "s", "Ы"]), (8, ["с", "c", "С"]), (12, ["й", "q", "Й"]), (20, ["3", "3", "№"])];
         const KAZAKH: [Row; 4] = [(1, ["ы", "s", "Ы"]), (8, ["с", "c", "С"]), (12, ["й", "q", "Й"]), (19, ["ә", "2", "Ә"])];
-        for (name, rows) in [("ABC", LATIN), ("Русская", RUSSIAN), ("Казахская", KAZAKH)] {
+        for (name, rows) in [("ABC", &LATIN[..]), ("Русская", &RUSSIAN), ("Казахская", &KAZAKH)] {
             let press = |text: &str| {
                 combo_in(text, |c, s| {
                     crate::mac::find_key(c, s, |k, m| rows.iter().find(|r| r.0 == k).map(|r| r.1[m as usize].into()))
@@ -220,6 +222,7 @@ mod tests {
             }
             if name == "ABC" {
                 assert!(press("cmd+#").unwrap_err().contains("не только на выбранное"), "снимок экрана под другим именем");
+                assert!(press("cmd+~").unwrap_err().contains("не только на выбранное"), "другое окно под другим именем");
                 assert_eq!(press("cmd+3").unwrap(), [Key::Meta, Key::Other(20)]);
             }
         }

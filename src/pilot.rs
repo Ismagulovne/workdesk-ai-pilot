@@ -609,22 +609,55 @@ impl Pilot {
     fn focused(&self, w: &Window) -> Result<bool, String> {
         #[cfg(target_os = "macos")]
         {
-            let pid = self.target.as_ref().map(|t| t.pid).unwrap_or(0);
-            let mut siblings = vec![];
-            for o in Window::all().map_err(es)? {
-                if o.id().ok() != Some(self.tid()) && o.pid().ok() == Some(pid) {
-                    // Окно могло закрыться, пока перебираем список.
-                    if let Ok(k) = frame_title(&o) {
-                        siblings.push(k);
-                    }
-                }
-            }
-            crate::mac::focused_here(&crate::mac::focus(pid), &frame_title(w)?, &siblings)
+            let (f, me, siblings) = self.focus_now(w)?;
+            crate::mac::focused_here(&f, &me, &siblings)
         }
         #[cfg(not(target_os = "macos"))]
         {
             Ok(w.is_focused().unwrap_or(false))
         }
+    }
+
+    /// Впереди ли выбранное окно: для мыши и focus_window.
+    fn in_front(&self, w: &Window) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.focus_now(w).is_ok_and(|(f, me, siblings)| crate::mac::in_front(f, &me, &siblings))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.focused(w).unwrap_or(false)
+        }
+    }
+
+    /// Что сейчас в фокусе, выбранное окно и соседние окна приложения. Фокус узнаём последним.
+    #[cfg(target_os = "macos")]
+    #[allow(clippy::type_complexity)]
+    fn focus_now(
+        &self,
+        w: &Window,
+    ) -> Result<(crate::mac::Focus, (crate::mac::Frame, String), Vec<(crate::mac::Frame, String)>), String> {
+        let pid = self.target.as_ref().map(|t| t.pid).unwrap_or(0);
+        let mut siblings = vec![];
+        for o in Window::all().map_err(es)? {
+            if o.id().ok() != Some(self.tid()) && o.pid().ok() == Some(pid) {
+                // Окно могло закрыться, пока перебираем список.
+                if let Ok(k) = frame_title(&o) {
+                    siblings.push(k);
+                }
+            }
+        }
+        let me = frame_title(w)?;
+        Ok((crate::mac::focus(pid), me, siblings))
+    }
+
+    /// Отказ, если человек сейчас вводит пароль в другом окне: ни нажать мышью, ни зажать Cmd или Shift.
+    fn not_typing_password(&self, _w: &Window) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        if !crate::mac::may_take_keys(crate::mac::secure_input(), || self.focused(_w).unwrap_or(false)) {
+            return Err("человек сейчас вводит пароль в другом окне - подождите и повторите".into());
+        }
+        Ok(())
     }
 
     /// Вывести выбранное окно вперёд. Получилось ли, проверяет вызывающий.
@@ -638,7 +671,7 @@ impl Pilot {
             // Программа выходит вперёд не сразу.
             let end = std::time::Instant::now() + Duration::from_millis(800);
             while std::time::Instant::now() < end && self.stop.check().is_ok() {
-                if self.focused(_w).unwrap_or(false) {
+                if self.in_front(_w) {
                     return true;
                 }
                 std::thread::sleep(Duration::from_millis(30));
@@ -652,7 +685,7 @@ impl Pilot {
     }
 
     fn front_for_mouse(&self, w: &Window) {
-        if !self.focused(w).unwrap_or(false) {
+        if !self.in_front(w) {
             self.raise(w);
             std::thread::sleep(Duration::from_millis(120));
         }
@@ -670,26 +703,37 @@ impl Pilot {
     /// окно, и это не окно входа и не поле пароля.
     fn keyboard_here(&self, w: &Window) -> Result<(), String> {
         self.stop.check()?;
-        if !self.focused(w)? {
+        policy::typing_allowed(&self.cfg, &w.title().unwrap_or_default())?;
+        // Окно и поле - из одного снимка фокуса: между двумя человек мог перейти в другую программу.
+        #[cfg(target_os = "macos")]
+        let (here, field) = {
+            let (f, me, siblings) = self.focus_now(w)?;
+            (crate::mac::focused_here(&f, &me, &siblings)?, crate::mac::not_password(&f))
+        };
+        #[cfg(not(target_os = "macos"))]
+        let here = self.focused(w)?;
+        if !here {
             return Err("окно не в фокусе: кликните внутри него (left_click) и повторите".into());
         }
-        policy::typing_allowed(&self.cfg, &w.title().unwrap_or_default())?;
         #[cfg(target_os = "macos")]
-        crate::mac::not_password(&crate::mac::focus(self.target.as_ref().map(|t| t.pid).unwrap_or(0)))?;
+        field?;
         #[cfg(not(target_os = "macos"))]
         if platform::focus_in_password_field(self.tid()) {
             return Err("фокус в поле пароля — пароль вводит человек, попросите пользователя".into());
         }
-        Ok(())
+        self.stop.check() // приложение могло отвечать долго
     }
 
-    fn with_mods(&mut self, mods: &str, f: impl FnOnce(&mut Self) -> Result<(), String>) -> Result<(), String> {
+    fn with_mods(&mut self, w: &Window, mods: &str, f: impl FnOnce(&mut Self) -> Result<(), String>) -> Result<(), String> {
         let mods: Vec<Key> = if mods.trim().is_empty() { vec![] } else { keys::combo(mods)?.0 };
         if let Some(k) = mods.iter().find(|k| !keys::is_modifier(k)) {
             return Err(format!("в text для мыши допускаются только модификаторы, получено {k:?}"));
         }
         // Повторная проверка стопа прямо перед нажатием: между проверкой окна и вводом
         // (OCR, диалог одобрения) человек мог нажать стоп.
+        if !mods.is_empty() {
+            self.not_typing_password(w)?;
+        }
         self.stop.check()?;
         self.press(&mods)?;
         self.mods = mods.clone();
@@ -768,11 +812,14 @@ impl Pilot {
     fn ready(&mut self, w: &Window, x: i32, y: i32) -> Result<(), String> {
         self.steady(x, y)?;
         self.not_covered(w, x, y)?;
-        #[cfg(target_os = "macos")]
-        if !crate::mac::may_take_keys(crate::mac::secure_input(), self.focused(w).unwrap_or(false)) {
-            return Err("человек сейчас вводит пароль в другом окне - подождите и повторите".into());
-        }
         self.stop.check()
+    }
+
+    /// То же перед нажатием кнопки. Медленный вопрос о пароле - первым, чтобы между проверкой места
+    /// и нажатием ничего не успело измениться.
+    fn ready_to_press(&mut self, w: &Window, x: i32, y: i32) -> Result<(), String> {
+        self.not_typing_password(w)?;
+        self.ready(w, x, y)
     }
 
     /// Навести курсор на проверенную точку.
@@ -809,10 +856,10 @@ impl Pilot {
             "middle" => Button::Middle,
             _ => Button::Left,
         };
-        self.with_mods(mods, |p| {
+        self.with_mods(&w, mods, |p| {
             p.aim(&w, x, y)?; // отвечая на вопрос, человек мог сдвинуть курсор
             for i in 1..=count {
-                p.ready(&w, x, y)?;
+                p.ready_to_press(&w, x, y)?;
                 p.button(btn, true, x, y, i)?;
                 p.button(btn, false, x, y, i)?;
                 if i < count {
@@ -831,8 +878,9 @@ impl Pilot {
         let (bx, by) = self.to_screen(&w, to.0, to.1)?;
         self.guard_click(&w, ax, ay)?;
         self.guard_click(&w, bx, by)?; // меню и списки срабатывают на отпускание
-        self.with_mods(mods, |p| {
+        self.with_mods(&w, mods, |p| {
             p.aim(&w, ax, ay)?;
+            p.ready_to_press(&w, ax, ay)?;
             p.press_left(ax, ay)?;
             let steps = 15;
             let r = (1..=steps)
@@ -855,12 +903,16 @@ impl Pilot {
 
     pub fn mouse_move(&mut self, at: (f64, f64)) -> R {
         let w = self.live()?;
-        let (x, y) = self.to_screen(&w, at.0, at.1)?;
-        if self.held.is_some() {
-            self.guard_click(&w, x, y)?; // отпустить кнопку здесь — всё равно что нажать
+        let r = self.to_screen(&w, at.0, at.1).and_then(|(x, y)| {
+            if self.held.is_some() {
+                self.guard_click(&w, x, y)?; // отпустить кнопку здесь — всё равно что нажать
+            }
+            self.aim(&w, x, y)
+        });
+        if r.is_err() && self.held.is_some() {
+            self.release_back(); // при отказе зажатой кнопка остаться не должна
         }
-        self.aim(&w, x, y)?;
-        Ok(Out::Text("OK".into()))
+        r.map(|_| Out::Text("OK".into()))
     }
 
     pub fn mouse_button(&mut self, down: bool) -> R {
@@ -868,6 +920,9 @@ impl Pilot {
         let at = self.cursor_inside(&w).and_then(|(x, y)| {
             self.guard_click(&w, x, y)?;
             self.aim(&w, x, y)?; // отвечая на вопрос, человек мог сдвинуть курсор
+            if down {
+                self.ready_to_press(&w, x, y)?;
+            }
             Ok((x, y))
         });
         match (down, at) {
@@ -915,7 +970,7 @@ impl Pilot {
             "right" => (a, Axis::Horizontal),
             _ => return Err("scroll_direction: up, down, left или right".into()),
         };
-        self.with_mods(mods, |p| {
+        self.with_mods(&w, mods, |p| {
             match pos {
                 Some((x, y)) => p.aim(&w, x, y)?,
                 None => {
@@ -1049,7 +1104,7 @@ impl Pilot {
 
     pub fn focus_window(&mut self) -> R {
         let w = self.live()?;
-        if self.raise(&w) || self.focused(&w).unwrap_or(false) {
+        if self.raise(&w) || self.in_front(&w) {
             Ok(Out::Text("Окно на переднем плане.".into()))
         } else if cfg!(target_os = "macos") {
             Err("не удалось вывести окно вперёд - попросите человека открыть его".into())
