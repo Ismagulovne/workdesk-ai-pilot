@@ -231,6 +231,19 @@ fn blocklist_blind(e: &str) -> Result<(), String> {
     ))
 }
 
+/// Windows: под точкой должно быть окно выбранного процесса; не удалось узнать - отказ, как на macOS.
+#[cfg(any(windows, test))]
+fn pid_verdict(pid: u32, under: Option<u32>) -> Result<(), String> {
+    match under {
+        Some(p) if p == pid => Ok(()),
+        Some(p) => Err(format!(
+            "в этой точке другое окно (процесс {p}) — ИИ нажимает только в выбранном окне. \
+             Выведите окно наверх (focus_window) и сделайте новый screenshot."
+        )),
+        None => Err("не удалось определить, какое окно находится в этой точке, - действие отклонено".into()),
+    }
+}
+
 /// Под точкой должно быть именно выбранное окно: другое окно того же приложения — тоже помеха.
 #[cfg(any(target_os = "macos", test))]
 fn cover_verdict(target: u32, under: Option<u32>) -> Result<(), String> {
@@ -714,13 +727,7 @@ impl Pilot {
     #[cfg(windows)]
     fn not_covered(&self, _w: &Window, sx: i32, sy: i32) -> Result<(), String> {
         let pid = self.target.as_ref().map(|t| t.pid).unwrap_or(0);
-        match platform::point_owner_pid(sx, sy) {
-            Some(p) if p != pid => Err(format!(
-                "в этой точке другое окно (процесс {p}) — ИИ нажимает только в выбранном окне. \
-                 Выведите окно наверх (focus_window) и сделайте новый screenshot."
-            )),
-            _ => Ok(()),
-        }
+        pid_verdict(pid, platform::point_owner_pid(sx, sy))
     }
 
     #[cfg(target_os = "macos")]
@@ -881,8 +888,14 @@ impl Pilot {
         #[cfg(target_os = "macos")]
         field?;
         #[cfg(not(target_os = "macos"))]
-        if platform::focus_in_password_field(self.tid()) {
-            return Err("фокус в поле пароля — пароль вводит человек, попросите пользователя".into());
+        match platform::focus_password_state(self.tid()) {
+            Some(false) => {}
+            Some(true) => return Err("фокус в поле пароля — пароль вводит человек, попросите пользователя".into()),
+            None => {
+                return Err("не удалось проверить, не поле ли пароля под фокусом, - ввод отклонён. \
+                            Попросите человека ввести это самому"
+                    .into())
+            }
         }
         self.stop.check() // приложение могло отвечать долго
     }
@@ -1333,6 +1346,13 @@ mod tests {
         assert!(same_shape((1200, 800), &g) && same_shape((600, 400), &g) && same_shape((1201, 799), &g));
         assert!(!same_shape((1200, 860), &g), "окно стало выше");
         assert!(!same_shape((1400, 800), &g), "окно стало шире");
+    }
+
+    #[test]
+    fn windows_unknown_owner_refused() {
+        assert!(pid_verdict(10, Some(10)).is_ok());
+        assert!(pid_verdict(10, Some(11)).is_err());
+        assert!(pid_verdict(10, None).is_err(), "окно под точкой неизвестно - отказ");
     }
 
     #[test]

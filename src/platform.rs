@@ -97,7 +97,25 @@ mod imp {
         }
     }
 
-    pub fn focus_in_password_field(id: u32) -> bool {
+    /// Поле пароля под фокусом: классическое Edit с ES_PASSWORD или, через UI Automation, любое
+    /// поле, которое само называет себя паролем (браузеры, WPF, UWP). None - проверить не удалось.
+    pub fn focus_password_state(id: u32) -> Option<bool> {
+        super::password_verdict(classic_password(id), uia_focus_is_password())
+    }
+
+    fn uia_focus_is_password() -> Option<bool> {
+        use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
+        use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation};
+        unsafe {
+            // Поток мог быть уже инициализирован иначе - это не помеха.
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
+            let el = uia.GetFocusedElement().ok()?;
+            Some(el.CurrentIsPassword().ok()?.as_bool())
+        }
+    }
+
+    fn classic_password(id: u32) -> bool {
         unsafe {
             let tid = GetWindowThreadProcessId(hwnd(id), std::ptr::null_mut());
             let mut gi: GUITHREADINFO = std::mem::zeroed();
@@ -291,14 +309,38 @@ mod imp {
     pub fn bring_to_front(_id: u32) -> bool {
         false
     }
-    pub fn focus_in_password_field(_id: u32) -> bool {
-        false
+    /// Linux: AT-SPI пока не подключён - поле пароля не распознаётся (известный пробел).
+    pub fn focus_password_state(_id: u32) -> Option<bool> {
+        Some(false)
     }
 }
 
 #[cfg(not(target_os = "macos"))]
 pub use imp::bring_to_front;
 #[cfg(not(target_os = "macos"))]
-pub use imp::focus_in_password_field;
+pub use imp::focus_password_state;
+
+/// Итог проверки поля пароля: классическое поле - точно пароль; иначе ответ UI Automation,
+/// а если он недоступен - «неизвестно» (ввод отклоняется, как на macOS).
+#[cfg(any(windows, test))]
+pub fn password_verdict(classic: bool, uia: Option<bool>) -> Option<bool> {
+    if classic {
+        Some(true)
+    } else {
+        uia
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn unknown_field_is_not_typed_into() {
+        use super::password_verdict as v;
+        assert_eq!(v(true, None), Some(true), "классическое поле пароля");
+        assert_eq!(v(false, Some(true)), Some(true), "поле пароля в браузере");
+        assert_eq!(v(false, Some(false)), Some(false));
+        assert_eq!(v(false, None), None, "проверить не удалось - не вводить");
+    }
+}
 #[cfg(windows)]
 pub use imp::point_owner_pid;

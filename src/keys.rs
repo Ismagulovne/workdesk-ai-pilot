@@ -7,8 +7,28 @@ use enigo::Key;
 #[cfg(not(target_os = "macos"))]
 pub fn combo(text: &str) -> Result<(Vec<Key>, bool), String> {
     let keys = parse_combo(text)?;
+    if leaves_window_pc(&keys) {
+        return Err(format!("сочетание «{text}» действует не только на выбранное окно - оно отклонено"));
+    }
     let enter = acts_like_enter(&keys);
     Ok((keys, enter))
+}
+
+/// Windows и Linux: сочетания, которые переключают или закрывают окна, открывают меню «Пуск»
+/// и системные окна, блокируют экран или меняют рабочий стол. Клавиша Windows (Super) - в любом
+/// сочетании: почти все её сочетания системные.
+#[cfg(any(not(target_os = "macos"), test))]
+fn leaves_window_pc(keys: &[Key]) -> bool {
+    let has = |k: Key| keys.contains(&k);
+    let any = |l: &[Key]| l.iter().any(|k| keys.contains(k));
+    let fkeys = [Key::F1, Key::F2, Key::F3, Key::F4, Key::F5, Key::F6, Key::F7, Key::F8, Key::F9, Key::F10, Key::F11, Key::F12];
+    let arrows = [Key::UpArrow, Key::DownArrow, Key::LeftArrow, Key::RightArrow];
+    let ctrl_alt = has(Key::Control) && has(Key::Alt);
+    has(Key::Meta)
+        || (has(Key::Alt) && any(&[Key::Tab, Key::Escape, Key::F4]))
+        || (has(Key::Control) && has(Key::Escape))
+        || (ctrl_alt && (any(&fkeys) || any(&arrows) || any(&[Key::Delete, Key::Backspace, Key::Tab])))
+        || (ctrl_alt && any(&[char_key('t'), char_key('l'), char_key('d')]))
 }
 
 #[cfg(target_os = "macos")]
@@ -241,6 +261,17 @@ mod tests {
                 assert!(press("cmd+~").unwrap_err().contains("не только на выбранное"), "другое окно под другим именем");
                 assert_eq!(press("cmd+3").unwrap(), [Key::Meta, Key::Other(20)]);
             }
+        }
+    }
+
+    #[test]
+    fn pc_system_combos_refused() {
+        for c in ["alt+tab", "alt+shift+tab", "alt+F4", "alt+esc", "win+d", "win+l", "win", "super+r", "ctrl+esc",
+            "ctrl+shift+esc", "ctrl+alt+delete", "ctrl+alt+F2", "ctrl+alt+left", "ctrl+alt+t", "ctrl+alt+l", "ctrl+alt+backspace"] {
+            assert!(leaves_window_pc(&parse_combo(c).unwrap()), "{c}");
+        }
+        for c in ["ctrl+s", "alt+f", "ctrl+tab", "ctrl+w", "ctrl+F4", "alt+left", "shift+tab", "F5", "ctrl+alt+s", "Return"] {
+            assert!(!leaves_window_pc(&parse_combo(c).unwrap()), "{c}");
         }
     }
 
