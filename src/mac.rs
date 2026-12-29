@@ -358,6 +358,14 @@ pub fn may_take_keys(secure_input: bool, already_here: impl FnOnce() -> bool) ->
     !secure_input || already_here()
 }
 
+pub fn password_refusal(unknown: bool) -> &'static str {
+    if unknown {
+        "не удалось проверить, в каком окне вводят пароль - попросите человека закончить ввод пароля и повторите"
+    } else {
+        "человек сейчас вводит пароль в другом окне - подождите и повторите"
+    }
+}
+
 /// Не ждать зависшее приложение дольше секунды. Срок, заданный общему элементу, действует на все.
 fn limit_waiting() {
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -416,6 +424,7 @@ pub fn focus(pid: u32) -> Focus {
             Attr::Failed => Err(()),
         });
     }
+    f.secure_input |= secure_input(); // пока приложение отвечало, человек мог начать вводить пароль
     f
 }
 
@@ -679,6 +688,7 @@ mod tests {
         assert_eq!(pick(&[w(other, "a.txt"), None], &me), None);
         assert!(!may_take_keys(true, || false), "человек вводит пароль в другом окне");
         assert!(may_take_keys(true, || true));
+        assert!(password_refusal(false).contains("в другом окне") && !password_refusal(true).contains("в другом окне"));
         assert!(may_take_keys(false, || panic!("лишний медленный вопрос перед кликом")));
     }
 

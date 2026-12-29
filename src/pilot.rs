@@ -229,6 +229,13 @@ fn cover_verdict(target: u32, under: Option<u32>) -> Result<(), String> {
     }
 }
 
+const NOT_HELD: &str = "кнопка мыши не зажата - начните с left_mouse_down";
+
+/// Кнопка отпущена из-за отказа: без этих слов ИИ решит, что перетаскивание продолжается.
+fn drag_cancelled(e: &str) -> String {
+    format!("{e}. Кнопка мыши отпущена, перетаскивание отменено - начните снова с left_mouse_down")
+}
+
 impl Pilot {
     pub fn new(cfg: Config, stop: Arc<Stop>) -> Self {
         Pilot { cfg, stop, enigo: None, target: None, shot: None, held: None, mods: vec![] }
@@ -236,8 +243,13 @@ impl Pilot {
 
     /// Отпустить нажатую нами левую кнопку там, где курсор (если её уже не отпустил поток стопа).
     fn release_button(&mut self) {
+        let at = self.cursor();
+        self.release_at(at);
+    }
+
+    fn release_at(&mut self, at: Result<(i32, i32), String>) {
         if self.held.take().is_some() && self.stop.take_held() {
-            if let Ok((x, y)) = self.cursor() {
+            if let Ok((x, y)) = at {
                 let _ = self.button(Button::Left, false, x, y, 1);
             }
         }
@@ -247,7 +259,10 @@ impl Pilot {
     fn release_back(&mut self) {
         if let (Some((x, y)), Ok(())) = (self.held, self.stop.check()) {
             let _ = self.move_to(x, y);
-            let _ = self.steady(x, y);
+            if self.steady(x, y).is_err() && cfg!(target_os = "macos") {
+                // Мышь ведёт человек. macOS примет отпускание и в точке нажатия, не бросив груз под курсором.
+                self.release_at(Ok((x, y)));
+            }
         }
         self.release_button();
     }
@@ -654,8 +669,15 @@ impl Pilot {
     /// Отказ, если человек сейчас вводит пароль в другом окне: ни нажать мышью, ни зажать Cmd или Shift.
     fn not_typing_password(&self, _w: &Window) -> Result<(), String> {
         #[cfg(target_os = "macos")]
-        if !crate::mac::may_take_keys(crate::mac::secure_input(), || self.focused(_w).unwrap_or(false)) {
-            return Err("человек сейчас вводит пароль в другом окне - подождите и повторите".into());
+        {
+            let mut unknown = false;
+            let here = || self.focused(_w).unwrap_or_else(|_| {
+                unknown = true;
+                false
+            });
+            if !crate::mac::may_take_keys(crate::mac::secure_input(), here) {
+                return Err(crate::mac::password_refusal(unknown).into());
+            }
         }
         Ok(())
     }
@@ -903,20 +925,26 @@ impl Pilot {
 
     pub fn mouse_move(&mut self, at: (f64, f64)) -> R {
         let w = self.live()?;
+        let holding = self.held.is_some();
         let r = self.to_screen(&w, at.0, at.1).and_then(|(x, y)| {
             if self.held.is_some() {
                 self.guard_click(&w, x, y)?; // отпустить кнопку здесь — всё равно что нажать
             }
             self.aim(&w, x, y)
         });
-        if r.is_err() && self.held.is_some() {
+        if holding && r.is_err() {
             self.release_back(); // при отказе зажатой кнопка остаться не должна
         }
-        r.map(|_| Out::Text("OK".into()))
+        r.map(|_| Out::Text("OK".into())).map_err(|e| if holding { drag_cancelled(&e) } else { e })
     }
 
     pub fn mouse_button(&mut self, down: bool) -> R {
         let w = self.live()?; // после стопа здесь же отпускается зажатая кнопка
+        if down {
+            self.release_back(); // повторное нажатие без отпускания
+        } else if self.held.is_none() {
+            return Err(NOT_HELD.into());
+        }
         let at = self.cursor_inside(&w).and_then(|(x, y)| {
             self.guard_click(&w, x, y)?;
             self.aim(&w, x, y)?; // отвечая на вопрос, человек мог сдвинуть курсор
@@ -926,15 +954,12 @@ impl Pilot {
             Ok((x, y))
         });
         match (down, at) {
-            (true, Ok((x, y))) => {
-                self.release_button(); // повторное нажатие без отпускания
-                self.press_left(x, y)?;
-            }
+            (true, Ok((x, y))) => self.press_left(x, y)?,
             (false, Ok(_)) => self.release_button(),
             (true, Err(e)) => return Err(e),
             (false, Err(e)) => {
                 self.release_back();
-                return Err(e);
+                return Err(drag_cancelled(&e));
             }
         }
         Ok(Out::Text("OK".into()))
@@ -1125,6 +1150,16 @@ mod tests {
         assert!(w <= 1568 && (w * h) <= 1_160_000);
         let (w, h) = fit(2880, 1800, 1568, 1_150_000); // Retina 2x
         assert!(w <= 1568 && h < 1000);
+    }
+
+    #[test]
+    fn released_button_is_reported() {
+        let mut p = Pilot::new(Config::default(), Arc::new(Stop::new()));
+        p.held = Some((1, 1)); // нажимали раньше, но поток стопа уже отпустил кнопку сам
+        p.release_at(Ok((1, 1)));
+        assert!(p.held.is_none());
+        let e = drag_cancelled("курсор сдвинулся");
+        assert!(e.starts_with("курсор сдвинулся. ") && e.contains("отпущена") && e.contains("left_mouse_down"));
     }
 
     #[test]
