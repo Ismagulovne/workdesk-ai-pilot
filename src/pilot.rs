@@ -124,6 +124,17 @@ fn same_shape(img: (u32, u32), g: &Geo) -> bool {
     (img.1 as f64 - h * scale).abs() <= 2.0 * scale.max(1.0)
 }
 
+/// Рамка окна и его снимок, сделанные при одном и том же размере.
+fn framed(w: &Window) -> Result<(Geo, RgbaImage), String> {
+    let g = geo(w)?;
+    let img = shoot(w)?;
+    #[cfg(target_os = "macos")]
+    if !same_shape(img.dimensions(), &g) {
+        return Err("размер окна менялся во время снимка - повторите действие".into());
+    }
+    Ok((g, img))
+}
+
 /// Точка окна под серединой пикселя снимка. Всегда внутри окна: на Retina снимок маленького окна
 /// больше самого окна, и простое округление крайнего пикселя уходило за край.
 fn to_point(px: f64, sent: u32, size: u32) -> i32 {
@@ -141,7 +152,13 @@ fn find(id: u32) -> Result<Window, String> {
         .map_err(|e| format!("не удалось получить список окон: {e}"))?
         .into_iter()
         .find(|w| w.id().ok() == Some(id))
-        .ok_or_else(|| format!("окно {id} не найдено (закрыто?)"))
+        .ok_or_else(|| {
+            if cfg!(target_os = "macos") {
+                format!("окно {id} не видно: закрыто, свёрнуто, скрыто или на другом рабочем столе. Попросите человека открыть его и выберите окно снова")
+            } else {
+                format!("окно {id} не найдено (закрыто?)")
+            }
+        })
 }
 
 /// Размер снимка, который отдаём модели: длинная сторона и число пикселей в пределах настроек.
@@ -378,8 +395,7 @@ impl Pilot {
         if self.cfg.blocked_targets.is_empty() {
             return Ok(());
         }
-        let g = geo(w)?;
-        let img = shoot(&w)?;
+        let (g, img) = framed(w)?;
         let lines = match crate::ocr::recognize_lines(&img) {
             Ok(l) => l,
             Err(e) => return blocklist_blind(&e),
@@ -408,7 +424,7 @@ impl Pilot {
         if self.cfg.blocked_targets.is_empty() {
             return Ok(());
         }
-        let img = shoot(&w)?;
+        let img = shoot(w)?;
         let lines = match crate::ocr::recognize_lines(&img) {
             Ok(l) => l,
             Err(e) => return blocklist_blind(&e),
@@ -468,12 +484,7 @@ impl Pilot {
             self.raise(&w);
             std::thread::sleep(Duration::from_millis(300));
         }
-        let g = geo(&w)?;
-        let img = shoot(&w)?;
-        #[cfg(target_os = "macos")]
-        if !same_shape(img.dimensions(), &g) {
-            return Err("размер окна менялся во время снимка - сделайте screenshot ещё раз".into());
-        }
+        let (g, img) = framed(&w)?;
         let (sw, sh) = fit(img.width(), img.height(), self.cfg.max_long_edge, self.cfg.max_pixels);
         let small = if (sw, sh) == (img.width(), img.height()) {
             img
@@ -498,7 +509,7 @@ impl Pilot {
             Some(s) => (s.sent_w as f64, s.sent_h as f64),
             None => return Err("сначала сделайте screenshot".into()),
         };
-        let img = shoot(&w)?;
+        let (_, img) = framed(&w)?;
         let (fx, fy) = (img.width() as f64 / sent_w, img.height() as f64 / sent_h);
         let x0 = (r[0].min(r[2]).max(0.0) * fx) as u32;
         let y0 = (r[1].min(r[3]).max(0.0) * fy) as u32;
@@ -621,7 +632,7 @@ impl Pilot {
         #[cfg(target_os = "macos")]
         {
             let pid = self.target.as_ref().map(|t| t.pid).unwrap_or(0);
-            if self.stop.check().is_err() || !frame_title(_w).is_ok_and(|k| crate::mac::raise(pid, &k)) {
+            if self.stop.check().is_err() || !frame_title(_w).is_ok_and(|k| crate::mac::raise(pid, &k, &|| self.stop.check().is_ok())) {
                 return false;
             }
             // Программа выходит вперёд не сразу.
@@ -757,6 +768,10 @@ impl Pilot {
     fn ready(&mut self, w: &Window, x: i32, y: i32) -> Result<(), String> {
         self.steady(x, y)?;
         self.not_covered(w, x, y)?;
+        #[cfg(target_os = "macos")]
+        if !crate::mac::may_take_keys(crate::mac::secure_input(), self.focused(w).unwrap_or(false)) {
+            return Err("человек сейчас вводит пароль в другом окне - подождите и повторите".into());
+        }
         self.stop.check()
     }
 

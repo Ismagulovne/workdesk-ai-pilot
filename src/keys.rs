@@ -19,7 +19,7 @@ pub fn combo(text: &str) -> Result<(Vec<Key>, bool), String> {
 /// То же в раскладке, которую описывает `find`.
 #[cfg(target_os = "macos")]
 fn combo_in(text: &str, find: impl Fn(char, bool) -> Option<crate::mac::Hit>) -> Result<(Vec<Key>, bool), String> {
-    let refused = || format!("сочетание «{text}» действует на всю систему, а не на выбранное окно, - оно отклонено");
+    let refused = || format!("сочетание «{text}» действует не только на выбранное окно - оно отклонено");
     let keys = parse_combo(text)?;
     let enter = acts_like_enter(&keys);
     if leaves_window(&keys) {
@@ -38,7 +38,8 @@ fn acts_like_enter(keys: &[Key]) -> bool {
     keys.iter().any(|k| matches!(k, Key::Return | Key::Space) || (ctrl && (*k == char_key('m') || *k == char_key('j'))))
 }
 
-/// Сочетания macOS, которые открывают Spotlight, переключают программы и рабочие столы,
+/// Сочетания macOS, которые действуют не только на выбранное окно: закрывают, прячут или переключают
+/// другие окна программы, открывают Spotlight, переключают программы и рабочие столы,
 /// снимают экран, блокируют Mac, завершают сеанс или включают VoiceOver.
 #[cfg(target_os = "macos")]
 fn leaves_window(keys: &[Key]) -> bool {
@@ -48,8 +49,8 @@ fn leaves_window(keys: &[Key]) -> bool {
     (has(Key::Meta) && any(&[Key::Space, Key::Tab]))
         || (has(Key::Meta) && has(Key::Alt) && has(Key::Escape))
         || (has(Key::Meta) && has(Key::Shift) && any(&digits))
-        || (has(Key::Meta) && (has(Key::Control) || has(Key::Shift)) && has(Key::Unicode('q')))
-        || (has(Key::Meta) && has(Key::Alt) && has(Key::Unicode('d')))
+        || (has(Key::Meta) && any(&[Key::Unicode('q'), Key::Unicode('h'), Key::Unicode('`')]))
+        || (has(Key::Meta) && has(Key::Alt) && any(&[Key::Unicode('d'), Key::Unicode('w'), Key::Unicode('m')]))
         || (has(Key::Meta) && has(Key::F5))
         || has(Key::F11)
         || (has(Key::Control) && any(&[Key::F1, Key::F2, Key::F3, Key::F4, Key::F5, Key::F6, Key::F7, Key::F8]))
@@ -218,7 +219,7 @@ mod tests {
                 assert!(press(c).unwrap_err().contains("латинские"), "{name}: {c}");
             }
             if name == "ABC" {
-                assert!(press("cmd+#").unwrap_err().contains("на всю систему"), "снимок экрана под другим именем");
+                assert!(press("cmd+#").unwrap_err().contains("не только на выбранное"), "снимок экрана под другим именем");
                 assert_eq!(press("cmd+3").unwrap(), [Key::Meta, Key::Other(20)]);
             }
         }
@@ -240,10 +241,11 @@ mod tests {
     #[test]
     fn system_wide_combos_refused() {
         for c in ["cmd+space", "cmd+tab", "cmd+shift+4", "ctrl+left", "cmd+alt+esc", "ctrl+cmd+q",
-            "cmd+shift+q", "cmd+alt+shift+q", "cmd+alt+d", "cmd+F5", "F11", "ctrl+F2"] {
-            assert!(combo(c).unwrap_err().contains("на всю систему"), "{c}");
+            "cmd+shift+q", "cmd+alt+shift+q", "cmd+alt+d", "cmd+F5", "F11", "ctrl+F2",
+            "cmd+q", "cmd+h", "cmd+alt+h", "cmd+alt+w", "cmd+alt+m", "cmd+grave"] {
+            assert!(combo(c).unwrap_err().contains("не только на выбранное"), "{c}");
         }
-        for c in ["cmd+s", "cmd+left", "alt+left", "shift+tab", "cmd+q", "cmd+d", "F5", "cmd+shift+z"] {
+        for c in ["cmd+s", "cmd+left", "alt+left", "shift+tab", "cmd+w", "cmd+d", "F5", "cmd+shift+z"] {
             assert!(!leaves_window(&parse_combo(c).unwrap()), "{c}");
         }
     }

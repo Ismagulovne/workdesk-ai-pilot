@@ -22,6 +22,8 @@ pub fn available() -> bool {
 /// Снимок окна в пикселях его экрана: на Retina вдвое больше размера в точках.
 /// Без тени, курсора и чужих окон, даже если окно чем-то закрыто.
 pub fn window(id: u32) -> Shot {
+    // Без этого вызова в программе без окон система может оборвать снимок.
+    objc2_core_graphics::CGMainDisplayID();
     let (tx, rx) = channel::<Shot>();
     let found = RcBlock::new(move |c: *mut SCShareableContent, e: *mut NSError| {
         if let Err(e) = unsafe { start(c, e, id, &tx) } {

@@ -314,8 +314,10 @@ fn frame_title(w: &Cf) -> Option<(Frame, String)> {
 
 /// Вывести вперёд именно это окно приложения. false - окно не найдено однозначно, приложение не
 /// ответило или человек сейчас вводит пароль в другом месте.
-pub fn raise(pid: u32, target: &(Frame, String)) -> bool {
-    if !may_raise(unsafe { IsSecureEventInputEnabled() } != 0) {
+/// `go` - жив ли стоп: спрашиваем перед каждым действием, пока приложение отвечало, всё могло измениться.
+pub fn raise(pid: u32, target: &(Frame, String), go: &dyn Fn() -> bool) -> bool {
+    let go = || go() && may_take_keys(secure_input(), false);
+    if !go() {
         return false;
     }
     let app = unsafe { AXUIElementCreateApplication(pid as i32) };
@@ -323,7 +325,7 @@ pub fn raise(pid: u32, target: &(Frame, String)) -> bool {
         return false;
     }
     let app = Cf(app);
-    unsafe { AXUIElementSetMessagingTimeout(app.0, 1.0) };
+    limit_waiting();
     let Attr::Value(list) = attr(&app, "AXWindows") else { return false };
     if unsafe { CFGetTypeID(list.0) != CFArrayGetTypeID() } {
         return false;
@@ -337,15 +339,33 @@ pub fn raise(pid: u32, target: &(Frame, String)) -> bool {
     let (up, front) = (name("AXRaise"), name("AXFrontmost"));
     unsafe {
         // Сначала окно, потом программа: иначе на миг вперёд вышло бы другое её окно.
-        AXUIElementPerformAction(windows[i].0, Retained::as_ptr(&up).cast()) == 0
+        go()
+            && AXUIElementPerformAction(windows[i].0, Retained::as_ptr(&up).cast()) == 0
+            && go()
             && AXUIElementSetAttributeValue(app.0, Retained::as_ptr(&front).cast(), kCFBooleanTrue) == 0
     }
 }
 
-/// Включён защищённый ввод - человек набирает пароль. Перехватить у него клавиши нельзя: конец
-/// пароля попал бы в выбранное окно.
-fn may_raise(secure_input: bool) -> bool {
-    !secure_input
+/// Система включила защищённый ввод: где-то набирают пароль.
+pub fn secure_input() -> bool {
+    unsafe { IsSecureEventInputEnabled() != 0 }
+}
+
+/// Можно ли вывести окно вперёд или нажать в нём мышью (это тоже выводит вперёд). Пока человек
+/// набирает пароль в другом месте - нельзя: конец пароля попал бы в выбранное окно.
+pub fn may_take_keys(secure_input: bool, already_here: bool) -> bool {
+    !secure_input || already_here
+}
+
+/// Не ждать зависшее приложение дольше секунды. Срок, заданный общему элементу, действует на все.
+fn limit_waiting() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| unsafe {
+        let sys = AXUIElementCreateSystemWide();
+        if !sys.is_null() {
+            AXUIElementSetMessagingTimeout(Cf(sys).0, 1.0);
+        }
+    });
 }
 
 /// Какое из окон приложения - выбранное: по рамке, а если таких несколько - ещё и по названию.
@@ -359,17 +379,19 @@ fn pick(windows: &[Option<(Frame, String)>], target: &(Frame, String)) -> Option
             _ => None,
         }
     };
-    one(false).or_else(|| one(true))
+    // Рамку какого-то окна узнать не удалось - выбранным может быть и оно, тогда решает название.
+    let unknown = windows.iter().any(Option::is_none);
+    if unknown { one(true) } else { one(false).or_else(|| one(true)) }
 }
 
 pub fn focus(pid: u32) -> Focus {
-    let mut f = Focus { secure_input: unsafe { IsSecureEventInputEnabled() } != 0, ..Focus::default() };
+    let mut f = Focus { secure_input: secure_input(), ..Focus::default() };
+    limit_waiting();
     let app = unsafe { AXUIElementCreateApplication(pid as i32) };
     if app.is_null() {
         return f;
     }
     let app = Cf(app);
-    unsafe { AXUIElementSetMessagingTimeout(app.0, 1.0) }; // зависшее приложение не должно вешать нас
     if let Attr::Value(v) = attr(&app, "AXFrontmost") {
         if unsafe { CFGetTypeID(v.0) == CFBooleanGetTypeID() } {
             f.frontmost = Some(unsafe { CFBooleanGetValue(v.0) } != 0);
@@ -382,7 +404,6 @@ pub fn focus(pid: u32) -> Focus {
         let sys = unsafe { AXUIElementCreateSystemWide() };
         if !sys.is_null() {
             let sys = Cf(sys);
-            unsafe { AXUIElementSetMessagingTimeout(sys.0, 1.0) };
             f.owns_keys = element(attr(&sys, "AXFocusedUIElement")).map(|e| unsafe { CFEqual(e.0, el.0) } != 0);
         }
         if let Attr::Value(v) = attr(&el, "AXRole") {
@@ -639,12 +660,14 @@ mod tests {
         let other = (600, 300, 500, 300);
         let w = |f: Frame, t: &str| Some((f, t.to_string()));
         let me = (DOC, "a.txt".to_string());
-        assert_eq!(pick(&[w(other, "a.txt"), None, w(DOC, "a.txt - изменён")], &me), Some(2));
+        assert_eq!(pick(&[w(other, "a.txt"), w(DOC, "a.txt - изменён")], &me), Some(1));
+        assert_eq!(pick(&[None, w(DOC, "b.txt")], &me), None, "выбранное окно не прочиталось - чужое не поднимаем");
+        assert_eq!(pick(&[None, w(DOC, "a.txt")], &me), Some(1));
         assert_eq!(pick(&[w(DOC, "b.txt"), w(DOC, "a.txt")], &me), Some(1), "друг над другом - по названию");
         assert_eq!(pick(&[w(DOC, "a.txt"), w(DOC, "a.txt")], &me), None, "не различить - не гадаем");
         assert_eq!(pick(&[w(other, "a.txt"), None], &me), None);
-        assert!(!may_raise(true), "человек вводит пароль");
-        assert!(may_raise(false));
+        assert!(!may_take_keys(true, false), "человек вводит пароль в другом окне");
+        assert!(may_take_keys(true, true) && may_take_keys(false, false));
     }
 
     #[test]
