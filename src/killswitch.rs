@@ -46,20 +46,54 @@ pub struct Stop {
     born: Instant,
     /// Левая кнопка мыши сейчас удерживается нами: при стопе её отпускает сам поток стопа.
     held: AtomicBool,
+    /// Где её нажали (x и y по 32 бита): отпускать там, а не под курсором человека.
+    held_at: AtomicU64,
+    /// Процесс завершается по сигналу: действия отклоняются, и новое «Да» этого не отменяет.
+    quit: AtomicBool,
+}
+
+pub const QUITTING: &str = "wdpilot завершается: управление окном остановлено.";
+
+fn pack(x: i32, y: i32) -> u64 {
+    ((x as u32 as u64) << 32) | (y as u32 as u64)
+}
+
+fn unpack(v: u64) -> (i32, i32) {
+    ((v >> 32) as u32 as i32, v as u32 as i32)
 }
 
 impl Stop {
     pub fn new() -> Self {
-        Stop { flag: AtomicBool::new(false), beat: AtomicU64::new(0), born: Instant::now(), held: AtomicBool::new(false) }
+        Stop {
+            flag: AtomicBool::new(false),
+            beat: AtomicU64::new(0),
+            born: Instant::now(),
+            held: AtomicBool::new(false),
+            held_at: AtomicU64::new(0),
+            quit: AtomicBool::new(false),
+        }
     }
 
-    pub fn set_held(&self) {
+    /// Левую кнопку нажимаем в (x, y).
+    pub fn set_held_at(&self, x: i32, y: i32) {
+        self.held_at.store(pack(x, y), Ordering::SeqCst);
         self.held.store(true, Ordering::SeqCst);
     }
 
-    /// Забрать право отпустить кнопку: true получает только один из потоков.
-    pub fn take_held(&self) -> bool {
-        self.held.swap(false, Ordering::SeqCst)
+    /// Забрать право отпустить кнопку и точку нажатия: получает только один из потоков.
+    pub fn take_held_at(&self) -> Option<(i32, i32)> {
+        self.held.swap(false, Ordering::SeqCst).then(|| unpack(self.held_at.load(Ordering::SeqCst)))
+    }
+
+    /// Сигнал завершения (SIGTERM, SIGHUP, SIGINT): остановить всё, как по стоп-клавише.
+    /// От SIGKILL защиты нет: процесс исчезает сразу, и зажатое им отпустить некому.
+    pub fn terminate(&self) {
+        self.quit.store(true, Ordering::SeqCst);
+        self.flag.store(true, Ordering::SeqCst);
+    }
+
+    pub fn quitting(&self) -> bool {
+        self.quit.load(Ordering::SeqCst)
     }
 
     pub fn beat(&self) {
@@ -81,11 +115,16 @@ impl Stop {
     }
 
     pub fn reset(&self) {
-        self.flag.store(false, Ordering::SeqCst);
+        if !self.quitting() {
+            self.flag.store(false, Ordering::SeqCst);
+        }
     }
 
     /// Можно ли действовать прямо сейчас: стоп не нажат и его поток жив.
     pub fn check(&self) -> Result<(), String> {
+        if self.quitting() {
+            return Err(QUITTING.into());
+        }
         if self.stopped() {
             return Err(STOPPED.into());
         }
@@ -163,7 +202,7 @@ fn watch<D>(
     open: impl Fn() -> Option<D>,
     granted: impl Fn() -> bool,
     poll: impl Fn(&D) -> Option<&'static str>,
-    release: impl Fn(),
+    release: impl Fn((i32, i32)),
 ) {
     let mut said = false;
     let dev = loop {
@@ -190,8 +229,10 @@ fn watch<D>(
             }
         }
         // ИИ после стопа может больше ничего не вызвать — кнопку мыши отпускаем здесь.
-        if stop.stopped() && stop.take_held() {
-            release();
+        if stop.stopped() {
+            if let Some(at) = stop.take_held_at() {
+                release(at);
+            }
         }
         stop.beat();
         std::thread::sleep(POLL);
@@ -264,7 +305,7 @@ mod tests {
         let (t, asked) = (s.clone(), Arc::new(AtomicU32::new(0)));
         let a = asked.clone();
         std::thread::spawn(move || {
-            watch(&t, || (a.fetch_add(1, Ordering::SeqCst) >= 3).then_some(()), || true, |_| None, || ())
+            watch(&t, || (a.fetch_add(1, Ordering::SeqCst) >= 3).then_some(()), || true, |_| None, |_| ())
         });
         assert_eq!(s.check_start(), Ok(()));
         assert!(asked.load(Ordering::SeqCst) >= 4);
@@ -274,7 +315,7 @@ mod tests {
     #[test]
     fn revoked_permission_stops_actions() {
         let s = Stop::new();
-        watch(&s, || Some(()), || false, |_| None, || ());
+        watch(&s, || Some(()), || false, |_| None, |_| ());
         assert_eq!(s.check(), Err(NOT_ALIVE.to_string()));
     }
 
@@ -282,14 +323,41 @@ mod tests {
     #[test]
     fn stop_releases_mouse_button() {
         let (s, n, polls) = (Stop::new(), AtomicU32::new(0), AtomicU32::new(0));
-        s.set_held();
+        let at = std::sync::Mutex::new(None);
+        s.set_held_at(-1440, 300);
         watch(&s, || Some(()), || polls.load(Ordering::SeqCst) < 25, |_| {
             polls.fetch_add(1, Ordering::SeqCst);
             Some("hotkey")
-        }, || {
+        }, |p| {
             n.fetch_add(1, Ordering::SeqCst);
+            *at.lock().unwrap() = Some(p);
         });
         assert!(s.stopped());
         assert_eq!(n.load(Ordering::SeqCst), 1);
+        assert_eq!(*at.lock().unwrap(), Some((-1440, 300)), "отпущена в точке нажатия, а не под курсором");
+    }
+
+    #[test]
+    fn held_point_survives_negative_coords() {
+        for (x, y) in [(0, 0), (-1440, 300), (2559, -900), (i32::MIN, i32::MAX)] {
+            assert_eq!(unpack(pack(x, y)), (x, y));
+        }
+        let s = Stop::new();
+        assert_eq!(s.take_held_at(), None);
+        s.set_held_at(5, 7);
+        assert_eq!(s.take_held_at(), Some((5, 7)));
+        assert_eq!(s.take_held_at(), None, "отпускает только один поток");
+    }
+
+    /// Сигнал завершения: всё отклоняется, и новое «Да» (reset) этого не отменяет.
+    #[test]
+    fn terminate_cannot_be_undone() {
+        let s = Stop::new();
+        s.beat();
+        s.terminate();
+        assert!(s.stopped() && s.quitting());
+        s.reset();
+        assert_eq!(s.check(), Err(QUITTING.to_string()));
+        assert!(s.sleep(5.0).is_err(), "долгое удержание клавиши прерывается сразу");
     }
 }

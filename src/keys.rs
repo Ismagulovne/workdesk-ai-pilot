@@ -32,10 +32,16 @@ fn combo_in(text: &str, find: impl Fn(char, bool) -> Option<crate::mac::Hit>) ->
     Ok((keys, enter))
 }
 
-/// Нажмёт ли сочетание кнопку, на которой стоит фокус: Enter, пробел, Ctrl+M и Ctrl+J.
+/// Нажмёт ли сочетание кнопку, на которой стоит фокус, или откроет выделенное: Enter, пробел,
+/// Ctrl+M и Ctrl+J, а также Cmd+O и Cmd+стрелка вниз (так открывают в Finder).
 fn acts_like_enter(keys: &[Key]) -> bool {
     let ctrl = keys.contains(&Key::Control);
-    keys.iter().any(|k| matches!(k, Key::Return | Key::Space) || (ctrl && (*k == char_key('m') || *k == char_key('j'))))
+    let cmd = keys.contains(&Key::Meta);
+    keys.iter().any(|k| {
+        matches!(k, Key::Return | Key::Space)
+            || (ctrl && (*k == char_key('m') || *k == char_key('j')))
+            || (cmd && (*k == char_key('o') || *k == Key::DownArrow))
+    })
 }
 
 /// Сочетания macOS, которые действуют не только на выбранное окно: закрывают, прячут или переключают
@@ -55,7 +61,17 @@ fn leaves_window(keys: &[Key]) -> bool {
         || has(Key::F11)
         || (has(Key::Control) && any(&[Key::F1, Key::F2, Key::F3, Key::F4, Key::F5, Key::F6, Key::F7, Key::F8]))
         || (has(Key::Control) && any(&[Key::Space, Key::UpArrow, Key::DownArrow, Key::LeftArrow, Key::RightArrow]))
+        // Увеличение и инверсия цветов всего экрана: ⌥⌘8, ⌥⌘=, ⌥⌘-, ^⌥⌘8.
+        || (has(Key::Meta) && has(Key::Alt) && any(&[Key::Unicode('8'), Key::Unicode('='), Key::Unicode('-'), Key::Unicode('+')]))
+        // Переход на рабочий стол 1-9.
+        || (has(Key::Control) && !has(Key::Meta) && any(&DESKTOPS))
 }
+
+#[cfg(target_os = "macos")]
+const DESKTOPS: [Key; 9] = [
+    Key::Unicode('1'), Key::Unicode('2'), Key::Unicode('3'), Key::Unicode('4'), Key::Unicode('5'),
+    Key::Unicode('6'), Key::Unicode('7'), Key::Unicode('8'), Key::Unicode('9'),
+];
 
 /// Снимок экрана и переход к другому окну macOS узнаёт по клавише, а не по символу:
 /// cmd+# - это та же Cmd+Shift+3, а cmd+~ - та же Cmd+Shift+`.
@@ -233,7 +249,11 @@ mod tests {
         for c in ["Return", "kp_enter", "space", "ctrl+m", "ctrl+J", "shift+space"] {
             assert!(acts_like_enter(&parse_combo(c).unwrap()), "{c}");
         }
-        for c in ["m", "Tab", "ctrl+s"] {
+        // Открыть выделенное в Finder - то же, что Enter.
+        for c in ["cmd+o", "cmd+down", "cmd+O"] {
+            assert!(acts_like_enter(&parse_combo(c).unwrap()), "{c}");
+        }
+        for c in ["m", "Tab", "ctrl+s", "o", "down", "cmd+up"] {
             assert!(!acts_like_enter(&parse_combo(c).unwrap()), "{c}");
         }
         // U+0003 в раскладках macOS — это Enter цифрового блока.
@@ -245,10 +265,11 @@ mod tests {
     fn system_wide_combos_refused() {
         for c in ["cmd+space", "cmd+tab", "cmd+shift+4", "ctrl+left", "cmd+alt+esc", "ctrl+cmd+q",
             "cmd+shift+q", "cmd+alt+shift+q", "cmd+alt+d", "cmd+F5", "F11", "ctrl+F2",
-            "cmd+q", "cmd+h", "cmd+alt+h", "cmd+alt+w", "cmd+alt+m", "cmd+grave"] {
+            "cmd+q", "cmd+h", "cmd+alt+h", "cmd+alt+w", "cmd+alt+m", "cmd+grave",
+            "cmd+alt+8", "cmd+alt+equal", "cmd+alt+minus", "ctrl+alt+cmd+8", "ctrl+1", "ctrl+9"] {
             assert!(combo(c).unwrap_err().contains("не только на выбранное"), "{c}");
         }
-        for c in ["cmd+s", "cmd+left", "alt+left", "shift+tab", "cmd+w", "cmd+d", "F5", "cmd+shift+z"] {
+        for c in ["cmd+s", "cmd+left", "alt+left", "shift+tab", "cmd+w", "cmd+d", "F5", "cmd+shift+z", "cmd+1", "cmd+equal"] {
             assert!(!leaves_window(&parse_combo(c).unwrap()), "{c}");
         }
     }

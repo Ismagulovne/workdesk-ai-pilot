@@ -100,6 +100,8 @@ fn main() {
     }
 
     let stop = killswitch::start();
+    #[cfg(unix)]
+    on_quit_signals(stop.clone());
     let mut pilot = pilot::Pilot::new(cfg, stop);
 
     let stdin = io::stdin();
@@ -121,6 +123,30 @@ fn main() {
             send(&mut out, resp);
         }
     }
+}
+
+/// SIGTERM, SIGHUP, SIGINT (клиент MCP закрылся, система выключается): остановить всё, как стоп-клавишей.
+/// Основной поток на ближайшей проверке (до 50 мс) прерывает действие и отпускает клавиши
+/// и модификаторы, поток стопа отпускает кнопку мыши; затем выход.
+/// От SIGKILL защиты нет: процесс исчезает сразу, и отпустить зажатое некому.
+#[cfg(unix)]
+fn on_quit_signals(stop: std::sync::Arc<killswitch::Stop>) {
+    use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+    let Ok(mut sigs) = signal_hook::iterator::Signals::new([SIGTERM, SIGHUP, SIGINT]) else {
+        eprintln!("wdpilot: не удалось подписаться на сигналы завершения");
+        return;
+    };
+    std::thread::spawn(move || {
+        if let Some(sig) = sigs.forever().next() {
+            stop.terminate();
+            eprintln!("wdpilot: сигнал {sig}, управление остановлено");
+            std::thread::sleep(std::time::Duration::from_millis(600));
+            if let Some(at) = stop.take_held_at() {
+                platform::release_left(at);
+            }
+            std::process::exit(128 + sig);
+        }
+    });
 }
 
 fn send(out: &mut impl Write, v: Value) {

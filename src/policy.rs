@@ -11,7 +11,23 @@ fn contains_any(hay: &str, needles: &[String]) -> Option<String> {
 }
 
 /// Можно ли вообще выдавать окно ИИ.
+/// Программы, из которых ИИ мог бы править настройки Pilot или снимать разрешения: терминалы,
+/// системные настройки, мониторинг процессов. Сверяются только по имени программы, не по заголовку:
+/// в 1С «терминал» встречается в названиях документов. Убрать настройками нельзя.
+/// xterm не в списке: на нём идёт e2e в CI (Linux).
+pub const MANDATORY_DENY_APPS: [&str; 10] = [
+    "terminal", "терминал", "iterm", "konsole", "powershell",
+    "system settings", "system preferences", "системные настройки", "activity monitor", "мониторинг системы",
+];
+
 pub fn window_allowed(cfg: &Config, app: &str, title: &str) -> Result<(), String> {
+    let a = app.to_lowercase();
+    if let Some(p) = MANDATORY_DENY_APPS.iter().find(|n| a.contains(*n)) {
+        return Err(format!(
+            "окно запрещено правилами (программа «{p}»): терминалы и системные настройки ИИ не выдаются - \
+             через них можно изменить настройки Pilot или разрешения"
+        ));
+    }
     if let Some(p) = contains_any(app, &cfg.deny_apps).or_else(|| contains_any(title, &cfg.deny_apps)) {
         return Err(format!("окно запрещено правилами (совпадение: «{p}»): менеджеры паролей и банковские приложения ИИ не выдаются"));
     }
@@ -109,5 +125,15 @@ mod tests {
         assert!(window_allowed(&c, "KeePassXC", "db.kdbx").is_err());
         assert!(window_allowed(&c, "1cv8", "1С:Предприятие").is_ok());
         assert!(window_allowed(&c, "Claude", "Claude").is_err());
+    }
+
+    #[test]
+    fn terminals_and_settings_denied_by_app_only() {
+        let c = Config::default();
+        for app in ["Terminal", "Терминал", "iTerm2", "WindowsTerminal", "konsole", "System Settings", "Системные настройки", "Activity Monitor"] {
+            assert!(window_allowed(&c, app, "любое").is_err(), "{app}");
+        }
+        assert!(window_allowed(&c, "1cv8", "Эквайринговый терминал: настройка").is_ok(), "заголовок 1С не запрещает");
+        assert!(window_allowed(&c, "Notes", "Заметки").is_ok());
     }
 }

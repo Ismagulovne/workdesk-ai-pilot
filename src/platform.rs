@@ -37,13 +37,12 @@ pub fn confirm(title: &str, text: &str) -> bool {
     }
 }
 
-/// Отпустить левую кнопку мыши там, где сейчас курсор (вызывает поток стопа).
-pub fn release_left() {
+/// Отпустить левую кнопку мыши (вызывает поток стопа): на macOS - в точке нажатия, на других ОС - где курсор.
+pub fn release_left(_at: (i32, i32)) {
+    // macOS отпускает ровно в точке нажатия, а не под курсором человека: груз не упадёт в чужое окно.
     #[cfg(target_os = "macos")]
     {
-        if let Some((x, y)) = crate::mac::cursor() {
-            crate::mac::button(crate::mac::LEFT, false, x, y, 1, 0);
-        }
+        crate::mac::button(crate::mac::LEFT, false, _at.0, _at.1, 1, 0);
     }
     #[cfg(not(target_os = "macos"))]
     {

@@ -229,6 +229,49 @@ fn cover_verdict(target: u32, under: Option<u32>) -> Result<(), String> {
     }
 }
 
+/// Точка у любого угла любого экрана. В углах macOS запускает «Активные углы»: блокировку экрана,
+/// Mission Control, Быструю заметку; левый верхний угол основного экрана - ещё и стоп.
+/// Экраны не узнали - отказ.
+#[cfg(any(target_os = "macos", test))]
+fn near_corner(x: i32, y: i32, screens: &[(i32, i32, i32, i32)], r: i32) -> bool {
+    if screens.is_empty() {
+        return true;
+    }
+    screens.iter().any(|&(sx, sy, w, h)| {
+        let near = |v: i32, edge: i32| (v - edge).abs() <= r;
+        (near(x, sx) || near(x, sx + w - 1)) && (near(y, sy) || near(y, sy + h - 1))
+    })
+}
+
+/// Ctrl с прокруткой - системное увеличение всего экрана macOS (если оно включено).
+#[cfg(any(target_os = "macos", test))]
+fn scroll_zooms_screen(mods: &str) -> bool {
+    mods.split('+').any(|m| matches!(m.trim().to_lowercase().as_str(), "ctrl" | "control" | "control_l" | "control_r"))
+}
+
+/// Где отпустить кнопку: в только что проверенной точке, а без неё - там, где нажимали.
+fn drop_point(verified: Option<(i32, i32)>, pressed: (i32, i32)) -> (i32, i32) {
+    verified.unwrap_or(pressed)
+}
+
+/// Знак, который может нажать кнопку или пункт под фокусом: перевод строки, пробел, табуляция
+/// (Tab переводит фокус на кнопку, пробел её нажимает).
+fn presses_focused(c: char) -> bool {
+    matches!(c, '\n' | ' ' | '\t')
+}
+
+/// Название окна от приложения или страницы - в одну строку и не длиннее `max`:
+/// переводами строк можно было бы дописать в окно согласия свой текст.
+fn one_line(s: &str, max: usize) -> String {
+    let flat: String = s.chars().map(|c| if c.is_control() || c == '\u{2028}' || c == '\u{2029}' { ' ' } else { c }).collect();
+    let flat = flat.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() > max {
+        flat.chars().take(max).collect::<String>() + "…"
+    } else {
+        flat
+    }
+}
+
 const NOT_HELD: &str = "кнопка мыши не зажата - начните с left_mouse_down";
 
 /// Кнопка отпущена из-за отказа: без этих слов ИИ решит, что перетаскивание продолжается.
@@ -241,15 +284,17 @@ impl Pilot {
         Pilot { cfg, stop, enigo: None, target: None, shot: None, held: None, mods: vec![] }
     }
 
-    /// Отпустить нажатую нами левую кнопку там, где курсор (если её уже не отпустил поток стопа).
+    /// Отпустить нажатую нами левую кнопку в точке нажатия (если её уже не отпустил поток стопа).
+    /// Под курсором нельзя: его мог сдвинуть человек, и груз упал бы в чужое окно.
     fn release_button(&mut self) {
-        let at = self.cursor();
-        self.release_at(at);
+        self.release_at(None);
     }
 
-    fn release_at(&mut self, at: Result<(i32, i32), String>) {
-        if self.held.take().is_some() && self.stop.take_held() {
-            if let Ok((x, y)) = at {
+    /// Отпустить в проверенной точке `at`, а без неё - в точке нажатия.
+    fn release_at(&mut self, at: Option<(i32, i32)>) {
+        if self.held.take().is_some() {
+            if let Some(pressed) = self.stop.take_held_at() {
+                let (x, y) = drop_point(at, pressed);
                 let _ = self.button(Button::Left, false, x, y, 1);
             }
         }
@@ -261,7 +306,7 @@ impl Pilot {
             let _ = self.move_to(x, y);
             if self.steady(x, y).is_err() && cfg!(target_os = "macos") {
                 // Мышь ведёт человек. macOS примет отпускание и в точке нажатия, не бросив груз под курсором.
-                self.release_at(Ok((x, y)));
+                self.release_at(Some((x, y)));
             }
         }
         self.release_button();
@@ -305,11 +350,13 @@ impl Pilot {
             let allowed = platform::confirm(
                 "WorkDesk AI Pilot — разрешить ИИ управлять окном?",
                 &format!(
-                    "ИИ-агент просит управлять окном:\n\n{app} — «{title}»\n\n\
+                    "ИИ-агент просит управлять окном:\n\n{} — «{}»\n\n\
                      Он будет видеть только это окно и нажимать в нём мышью и клавиатурой.\n\
                      Пароли, коды и платёжные данные он вводить не будет.\n\n\
                      Остановить в любой момент: {} или увести мышь в левый верхний угол экрана.\n\n\
                      Разрешить?",
+                    one_line(&app, 60),
+                    one_line(&title, 120),
                     killswitch::KEYS
                 ),
             );
@@ -436,18 +483,31 @@ impl Pilot {
 
     /// Enter может открыть выделенную запрещённую цель: если она видна — спросить пользователя.
     fn guard_enter(&mut self, w: &Window) -> Result<(), String> {
+        self.enter_check(w).map(|_| ())
+    }
+
+    /// То же для ввода текста: одно «Да» человека на весь текст, а не на каждый пробел.
+    fn guard_typing(&mut self, w: &Window, approved: &mut bool) -> Result<(), String> {
+        if !*approved {
+            *approved = self.enter_check(w)?;
+        }
+        Ok(())
+    }
+
+    /// Ok(true) - запретная цель видна, и человек разрешил действие.
+    fn enter_check(&mut self, w: &Window) -> Result<bool, String> {
         if self.cfg.blocked_targets.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let img = shoot(w)?;
         let lines = match crate::ocr::recognize_lines(&img) {
             Ok(l) => l,
-            Err(e) => return blocklist_blind(&e),
+            Err(e) => return blocklist_blind(&e).map(|_| false),
         };
         let all = lines.iter().map(|l| l.0.as_str()).collect::<Vec<_>>().join("\n");
         match crate::ocr::find_protected(&all, &self.cfg.blocked_targets).map(String::from) {
-            Some(blocked) => self.ask_override(&blocked, "нажать Enter"),
-            None => Ok(()),
+            Some(blocked) => self.ask_override(&blocked, "нажать Enter, пробел или Tab").map(|_| true),
+            None => Ok(false),
         }
     }
 
@@ -565,6 +625,10 @@ impl Pilot {
         let sy = g.y + to_point(y, s.sent_h, g.h);
         if sx.abs() <= killswitch::CORNER + 1 && sy.abs() <= killswitch::CORNER + 1 {
             return Err("точка совпадает с углом-стопом экрана".into());
+        }
+        #[cfg(target_os = "macos")]
+        if near_corner(sx, sy, &crate::mac::display_rects(), killswitch::CORNER + 1) {
+            return Err("точка в углу экрана: там macOS запускает «Активные углы» - действие отклонено".into());
         }
         self.not_covered(w, sx, sy)?;
         Ok((sx, sy))
@@ -854,12 +918,12 @@ impl Pilot {
     fn press_left(&mut self, x: i32, y: i32) -> Result<(), String> {
         // Отметка ставится до нажатия: стоп в этот миг не оставит кнопку зажатой.
         self.held = Some((x, y));
-        self.stop.set_held();
+        self.stop.set_held_at(x, y);
         let r = self.button(Button::Left, true, x, y, 1).and_then(|_| self.stop.check());
         if r.is_err() {
             // Без оглядки на отметку: поток стопа мог «отпустить» кнопку ещё до нажатия.
             self.held = None;
-            self.stop.take_held();
+            self.stop.take_held_at();
             let _ = self.button(Button::Left, false, x, y, 1);
         }
         r
@@ -915,7 +979,7 @@ impl Pilot {
                 .and_then(|_| p.ready(&w, bx, by));
             // Кнопку отпускаем в любом случае, в том числе после стопа.
             match r {
-                Ok(()) => p.release_button(),
+                Ok(()) => p.release_at(Some((bx, by))), // в проверенной точке, а не там, куда сдвинули курсор
                 Err(_) => p.release_back(),
             }
             r
@@ -955,7 +1019,7 @@ impl Pilot {
         });
         match (down, at) {
             (true, Ok((x, y))) => self.press_left(x, y)?,
-            (false, Ok(_)) => self.release_button(),
+            (false, Ok((x, y))) => self.release_at(Some((x, y))),
             (true, Err(e)) => return Err(e),
             (false, Err(e)) => {
                 self.release_back();
@@ -987,6 +1051,10 @@ impl Pilot {
                 None
             }
         };
+        #[cfg(target_os = "macos")]
+        if scroll_zooms_screen(mods) {
+            return Err("Ctrl с прокруткой увеличивает весь экран macOS - отклонено".into());
+        }
         let a = (amount.round() as i32).clamp(1, 50);
         let (len, axis) = match dir {
             "up" => (-a, Axis::Vertical),
@@ -1015,9 +1083,12 @@ impl Pilot {
         self.ensure_keyboard(&w)?;
         let text = &text.replace("\r\n", "\n").replace('\r', "\n");
         policy::text_allowed(text)?;
-        // Перевод строки и пробел в начале могут нажать кнопку, на которой стоит фокус.
-        if text.contains('\n') || text.starts_with(' ') {
-            self.guard_enter(&w)?;
+        // Перевод строки, пробел и Tab могут нажать кнопку под фокусом: проверка до ввода
+        // (без распознавания текста при непустом списке запретов здесь же и отказ)
+        // и ещё раз перед каждым таким знаком.
+        let mut approved = false;
+        if text.chars().any(presses_focused) {
+            self.guard_typing(&w, &mut approved)?;
         }
         self.keyboard_here(&w)?; // пока шла проверка или вопрос, фокус мог уйти
         #[cfg(windows)]
@@ -1029,17 +1100,16 @@ impl Pilot {
             }
             // В буфере картинка или файлы — не трогаем их, вводим посимвольно.
             // Переводы строк и табуляцию — клавишами, остальное — через SendInput.
-            for part in text.split_inclusive(['\n', '\t']) {
+            for part in text.split_inclusive(['\n', '\t', ' ']) {
                 let (body, special) = match part.chars().last() {
                     Some('\n') => (&part[..part.len() - 1], Some(Key::Return)),
                     Some('\t') => (&part[..part.len() - 1], Some(Key::Tab)),
+                    Some(' ') => (&part[..part.len() - 1], Some(Key::Space)),
                     _ => (part, None),
                 };
                 platform::type_unicode(body, &|| self.keyboard_here(&w))?;
                 if let Some(k) = special {
-                    if k == Key::Return {
-                        self.guard_enter(&w)?;
-                    }
+                    self.guard_typing(&w, &mut approved)?;
                     self.keyboard_here(&w)?;
                     self.enigo()?.key(k, Direction::Click).map_err(ie)?;
                     std::thread::sleep(Duration::from_millis(20));
@@ -1049,6 +1119,9 @@ impl Pilot {
         }
         #[allow(unreachable_code)]
         for c in text.chars() {
+            if presses_focused(c) {
+                self.guard_typing(&w, &mut approved)?;
+            }
             // Перед каждым символом — то же окно и не поле пароля.
             self.keyboard_here(&w)?;
             let en = self.enigo()?;
@@ -1156,7 +1229,7 @@ mod tests {
     fn released_button_is_reported() {
         let mut p = Pilot::new(Config::default(), Arc::new(Stop::new()));
         p.held = Some((1, 1)); // нажимали раньше, но поток стопа уже отпустил кнопку сам
-        p.release_at(Ok((1, 1)));
+        p.release_at(Some((1, 1)));
         assert!(p.held.is_none());
         let e = drag_cancelled("курсор сдвинулся");
         assert!(e.starts_with("курсор сдвинулся. ") && e.contains("отпущена") && e.contains("left_mouse_down"));
@@ -1190,6 +1263,49 @@ mod tests {
         assert!(cover_verdict(7, Some(7)).is_ok());
         assert!(cover_verdict(7, Some(8)).is_err(), "другое окно, даже того же приложения");
         assert!(cover_verdict(7, None).is_err(), "неизвестно - отказ");
+    }
+
+    /// Табуляция переводит фокус на кнопку, пробел её нажимает: проверка нужна не только для Enter
+    /// и не только для пробела в начале текста.
+    #[test]
+    fn space_and_tab_can_press_focused() {
+        for t in ["\t ", "x ", "a\tb", "строка\n", " в начале"] {
+            assert!(t.chars().any(presses_focused), "{t:?}");
+        }
+        for t in ["слово", "1С:Предприятие", ""] {
+            assert!(!t.chars().any(presses_focused), "{t:?}");
+        }
+    }
+
+    #[test]
+    fn consent_title_is_one_line() {
+        assert_eq!(one_line("Заметки\n\nРазрешить? Да\r\n", 120), "Заметки Разрешить? Да");
+        assert_eq!(one_line("a\u{2028}b\tc", 120), "a b c");
+        assert_eq!(one_line(&"я".repeat(200), 120).chars().count(), 121);
+    }
+
+    #[test]
+    fn button_released_where_checked() {
+        assert_eq!(drop_point(Some((40, 50)), (10, 10)), (40, 50), "конец перетаскивания");
+        assert_eq!(drop_point(None, (10, 10)), (10, 10), "сбой - там, где нажимали, а не под курсором");
+    }
+
+    #[test]
+    fn hot_corners_refused() {
+        let screens = [(0, 0, 1512, 982), (-1920, -98, 1920, 1080)];
+        for (x, y) in [(1511, 0), (0, 981), (1510, 980), (-1920, -98), (-1, 981), (-1919, 981)] {
+            assert!(near_corner(x, y, &screens, 4), "({x}, {y})");
+        }
+        for (x, y) in [(700, 400), (1511, 500), (-960, -98), (20, 0)] {
+            assert!(!near_corner(x, y, &screens, 4), "({x}, {y})");
+        }
+        assert!(near_corner(700, 400, &[], 4), "экраны неизвестны - отказ");
+    }
+
+    #[test]
+    fn ctrl_scroll_refused() {
+        assert!(scroll_zooms_screen("ctrl") && scroll_zooms_screen("shift+Control"));
+        assert!(!scroll_zooms_screen("") && !scroll_zooms_screen("shift") && !scroll_zooms_screen("cmd"));
     }
 
     #[test]

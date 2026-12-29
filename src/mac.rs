@@ -48,6 +48,7 @@ extern "C" {
     fn CGEventPost(tap: u32, ev: CFTypeRef);
     fn CGMainDisplayID() -> u32;
     fn CGDisplayBounds(display: u32) -> CGRect;
+    fn CGGetActiveDisplayList(max: u32, displays: *mut u32, count: *mut u32) -> i32;
     fn CGPreflightScreenCaptureAccess() -> bool;
     fn CGRequestScreenCaptureAccess() -> bool;
 }
@@ -208,6 +209,22 @@ pub fn button(b: u32, down: bool, x: i32, y: i32, nth: i64, flags: u64) -> bool 
         (_, false) => 26,
     };
     post(kind, b, x, y, nth, flags)
+}
+
+/// Рамки всех включённых экранов (x, y, ширина, высота) в координатах мыши.
+pub fn display_rects() -> Vec<(i32, i32, i32, i32)> {
+    let mut ids = [0u32; 16];
+    let mut n = 0u32;
+    if unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut n) } != 0 {
+        return vec![];
+    }
+    ids[..(n as usize).min(ids.len())]
+        .iter()
+        .map(|&d| {
+            let b = unsafe { CGDisplayBounds(d) };
+            (b.origin.x as i32, b.origin.y as i32, b.size.x as i32, b.size.y as i32)
+        })
+        .collect()
 }
 
 /// Переместить курсор; `drag` — с нажатой левой кнопкой.
