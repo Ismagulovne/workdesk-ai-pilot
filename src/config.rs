@@ -25,6 +25,13 @@ pub struct Config {
     /// клик по ней, по кнопке запуска или Enter, пока она видна, — только с одобрения
     /// пользователя. Заполняет и правит пользователь: `wdpilot --block "…"`, `--unblock "…"`.
     pub blocked_targets: Vec<String>,
+    /// config.json есть, но прочитать его не удалось. Пока это так, окна ИИ не выдаются:
+    /// иначе список запретов молча оказался бы пустым.
+    #[serde(skip)]
+    pub broken: Option<String>,
+    /// Настройки взяты из файла (а не созданы в тесте) — перечитывать его при работе.
+    #[serde(skip)]
+    pub from_file: bool,
 }
 
 impl Default for Config {
@@ -49,6 +56,8 @@ impl Default for Config {
             save_screenshots: false,
             log_typed_text: false,
             blocked_targets: vec![],
+            broken: None,
+            from_file: false,
         }
     }
 }
@@ -70,19 +79,53 @@ pub fn log_dir() -> PathBuf {
 
 impl Config {
     pub fn save(&self) -> Result<(), String> {
+        if let Some(e) = &self.broken {
+            return Err(e.clone()); // не затирать настройки человека
+        }
         std::fs::create_dir_all(app_dir()).map_err(|e| e.to_string())?;
         let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
         std::fs::write(app_dir().join("config.json"), text).map_err(|e| e.to_string())
     }
 
+    fn unreadable(e: &str) -> Config {
+        let m = format!(
+            "Настройки не прочитаны ({e}), поэтому список запретов неизвестен и окна не выдаются. \
+             Попросите человека исправить или удалить файл config.json в папке настроек WorkDeskPilot."
+        );
+        eprintln!("wdpilot: {m}");
+        Config { broken: Some(m), ..Config::default() }
+    }
+
+    fn parse(bytes: &[u8]) -> Config {
+        let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes); // метка UTF-8 от Блокнота
+        serde_json::from_slice(bytes).unwrap_or_else(|e| Config::unreadable(&e.to_string()))
+    }
+
+    /// Подхватить запреты, которые человек добавил во время работы (`wdpilot --block`).
+    /// Только добавляем: снять запрет можно лишь перезапуском, чтобы этого не сделал ИИ.
+    pub fn add_bans(&mut self, fresh: &Config) -> Result<(), String> {
+        if let Some(e) = &fresh.broken {
+            return Err(e.clone());
+        }
+        for (old, new) in [
+            (&mut self.blocked_targets, &fresh.blocked_targets),
+            (&mut self.deny_apps, &fresh.deny_apps),
+            (&mut self.secret_title_patterns, &fresh.secret_title_patterns),
+        ] {
+            for n in new {
+                if !old.contains(n) {
+                    old.push(n.clone());
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn load() -> Config {
         let path = app_dir().join("config.json");
-        let mut cfg = match std::fs::read_to_string(&path) {
-            Ok(text) => serde_json::from_str(&text).unwrap_or_else(|e| {
-                eprintln!("wdpilot: config.json не прочитан ({e}), беру настройки по умолчанию");
-                Config::default()
-            }),
-            Err(_) => {
+        let mut cfg = match std::fs::read(&path) {
+            Ok(bytes) => Config::parse(&bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let cfg = Config::default();
                 let _ = std::fs::create_dir_all(app_dir());
                 if let Ok(text) = serde_json::to_string_pretty(&cfg) {
@@ -90,7 +133,9 @@ impl Config {
                 }
                 cfg
             }
+            Err(e) => Config::unreadable(&e.to_string()),
         };
+        cfg.from_file = true;
         // Обязательные запреты нельзя убрать настройками: ИИ не управляет ни самим Pilot,
         // ни чатом Claude (иначе мог бы сам нажать «Разрешить»).
         for m in MANDATORY_DENY {
@@ -114,5 +159,27 @@ mod tests {
             assert!(c.deny_apps.iter().any(|d| d == m));
         }
         assert!(c.blocked_targets.is_empty());
+    }
+
+    use super::Config;
+
+    #[test]
+    fn damaged_file_does_not_drop_bans() {
+        for bad in [&b"{\"blocked_targets\": [\"x\"],}"[..], b"\xFF\xFE{\0}\0"] {
+            let c = Config::parse(bad);
+            assert!(c.broken.is_some());
+            assert!(c.save().is_err(), "файл человека не затирается");
+            assert!(Config::default().add_bans(&c).is_err());
+        }
+        let c = Config::parse(b"\xEF\xBB\xBF{\"blocked_targets\": [\"x\"]}");
+        assert!(c.broken.is_none());
+        assert_eq!(c.blocked_targets, ["x"]);
+    }
+
+    #[test]
+    fn bans_added_while_running() {
+        let mut run = Config { blocked_targets: vec!["a".into()], ..Config::default() };
+        run.add_bans(&Config { blocked_targets: vec!["b".into()], ..Config::default() }).unwrap();
+        assert_eq!(run.blocked_targets, ["a", "b"], "новый запрет действует, прежний не снят");
     }
 }

@@ -5,7 +5,7 @@ use objc2::rc::Retained;
 use objc2::MainThreadMarker;
 use objc2_app_kit::{
     NSAlert, NSAlertSecondButtonReturn, NSAlertStyle, NSApplication, NSApplicationActivationPolicy, NSEvent,
-    NSEventMask, NSModalPanelWindowLevel, NSModalResponse, NSWindow,
+    NSEventMask, NSModalPanelWindowLevel, NSModalResponse, NSScreen, NSWindow,
 };
 use objc2_foundation::{NSActivityOptions, NSPoint, NSProcessInfo, NSString};
 use std::ffi::c_void;
@@ -37,6 +37,13 @@ extern "C" {
     fn AXUIElementGetTypeID() -> usize;
     fn AXValueGetTypeID() -> usize;
     fn AXValueGetValue(v: CFTypeRef, kind: u32, out: *mut c_void) -> u8;
+    fn AXUIElementCreateSystemWide() -> CFTypeRef;
+    fn CGEventCreate(source: CFTypeRef) -> CFTypeRef;
+    fn CGEventCreateMouseEvent(source: CFTypeRef, kind: u32, at: CGPoint, button: u32) -> CFTypeRef;
+    fn CGEventGetLocation(ev: CFTypeRef) -> CGPoint;
+    fn CGEventSetFlags(ev: CFTypeRef, flags: u64);
+    fn CGEventSetIntegerValueField(ev: CFTypeRef, field: u32, value: i64);
+    fn CGEventPost(tap: u32, ev: CFTypeRef);
     fn CGMainDisplayID() -> u32;
     fn CGDisplayBounds(display: u32) -> CGRect;
     fn CGPreflightScreenCaptureAccess() -> bool;
@@ -44,6 +51,9 @@ extern "C" {
 }
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
+    static kCFRunLoopDefaultMode: CFTypeRef;
+    fn CFRunLoopRunInMode(mode: CFTypeRef, secs: f64, one: u8) -> i32;
+    fn CFEqual(a: CFTypeRef, b: CFTypeRef) -> u8;
     fn CFRelease(v: CFTypeRef);
     fn CFGetTypeID(v: CFTypeRef) -> usize;
     fn CFStringGetTypeID() -> usize;
@@ -123,6 +133,81 @@ pub fn no_nap() {
     std::mem::forget(act); // действует, пока жив процесс
 }
 
+/// Обработать накопившиеся уведомления системы. Между вызовами мы спим на чтении stdin, и без
+/// этого раскладка и размер экрана остались бы такими, какими были при прошлом вызове.
+fn pump() {
+    const HANDLED_SOURCE: i32 = 4;
+    for _ in 0..100 {
+        if unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.0, 1) } != HANDLED_SOURCE {
+            break;
+        }
+    }
+}
+
+// ---------- мышь ----------
+
+pub const LEFT: u32 = 0;
+pub const RIGHT: u32 = 1;
+pub const MIDDLE: u32 = 2;
+
+pub fn cursor() -> Option<(i32, i32)> {
+    let ev = unsafe { CGEventCreate(null()) };
+    if ev.is_null() {
+        return None;
+    }
+    let p = unsafe { CGEventGetLocation(Cf(ev).0) };
+    Some((p.x.floor() as i32, p.y.floor() as i32))
+}
+
+/// Флаги зажатых модификаторов для события мыши.
+pub fn flags(mods: &[enigo::Key]) -> u64 {
+    use enigo::Key;
+    mods.iter().fold(0, |f, k| {
+        f | match k {
+            Key::Shift => 0x2_0000,
+            Key::Control => 0x4_0000,
+            Key::Alt => 0x8_0000,
+            Key::Meta => 0x10_0000,
+            _ => 0,
+        }
+    })
+}
+
+fn post(kind: u32, button: u32, x: i32, y: i32, nth: i64, flags: u64) -> bool {
+    const CLICK_STATE: u32 = 1;
+    let at = CGPoint { x: x as f64 + 0.5, y: y as f64 + 0.5 };
+    let ev = unsafe { CGEventCreateMouseEvent(null(), kind, at, button) };
+    if ev.is_null() {
+        return false;
+    }
+    let ev = Cf(ev);
+    unsafe {
+        CGEventSetIntegerValueField(ev.0, CLICK_STATE, nth);
+        CGEventSetFlags(ev.0, flags);
+        CGEventPost(0, ev.0);
+    }
+    true
+}
+
+/// Нажать или отпустить кнопку ровно в проверенной точке. Библиотека ввода берёт для этого текущее
+/// положение курсора, а оно могло измениться. `nth` — номер клика: 2 — двойной.
+pub fn button(b: u32, down: bool, x: i32, y: i32, nth: i64, flags: u64) -> bool {
+    let kind = match (b, down) {
+        (LEFT, true) => 1,
+        (LEFT, false) => 2,
+        (RIGHT, true) => 3,
+        (RIGHT, false) => 4,
+        (_, true) => 25,
+        (_, false) => 26,
+    };
+    post(kind, b, x, y, nth, flags)
+}
+
+/// Переместить курсор; `drag` — с нажатой левой кнопкой.
+pub fn move_to(x: i32, y: i32, drag: bool, flags: u64) -> bool {
+    post(if drag { 6 } else { 5 }, LEFT, x, y, 0, flags)
+}
+
 // ---------- окно под точкой ----------
 
 /// Номер окна, которое получит нажатие в этой точке. Спрашиваем саму систему: она пропускает
@@ -131,7 +216,10 @@ pub fn window_at(x: i32, y: i32) -> Option<u32> {
     let mtm = MainThreadMarker::new()?;
     // У Cocoa начало координат внизу основного экрана, у снимков и мыши — вверху.
     let h = unsafe { CGDisplayBounds(CGMainDisplayID()) }.size.y;
-    if h <= 0.0 {
+    pump();
+    let screens = NSScreen::screens(mtm);
+    // NSWindow считает от своей, сохранённой высоты экрана. Разошлись — проверили бы другую точку.
+    if h <= 0.0 || screens.is_empty() || (screens.objectAtIndex(0).frame().size.height - h).abs() > 0.5 {
         return None;
     }
     // Середина точки: на границе система относит её к соседнему окну.
@@ -192,6 +280,9 @@ fn pair(a: Attr, kind: u32) -> Option<CGPoint> {
 pub struct Focus {
     /// Приложение на переднем плане; None — узнать не удалось.
     pub frontmost: Option<bool>,
+    /// Клавиши получает именно элемент этого приложения, а не панель поверх него (Spotlight и
+    /// подобные не уводят приложение с переднего плана). None — узнать не удалось.
+    pub owns_keys: Option<bool>,
     /// Окно с фокусом: рамка и название.
     pub window: Option<(Frame, String)>,
     /// Роль элемента с фокусом.
@@ -225,6 +316,12 @@ pub fn focus(pid: u32) -> Focus {
         }
     }
     if let Some(el) = element(attr(&app, "AXFocusedUIElement")) {
+        let sys = unsafe { AXUIElementCreateSystemWide() };
+        if !sys.is_null() {
+            let sys = Cf(sys);
+            unsafe { AXUIElementSetMessagingTimeout(sys.0, 1.0) };
+            f.owns_keys = element(attr(&sys, "AXFocusedUIElement")).map(|e| unsafe { CFEqual(e.0, el.0) } != 0);
+        }
         if let Attr::Value(v) = attr(&el, "AXRole") {
             f.role = string(&v);
         }
@@ -267,6 +364,11 @@ pub fn focused_here(f: &Focus, target: &(Frame, String), siblings: &[(Frame, Str
         Some(false) => return Ok(false),
         None => return Err(FOCUS_UNKNOWN.into()),
     }
+    match f.owns_keys {
+        Some(true) => {}
+        Some(false) => return Ok(false),
+        None => return Err(FOCUS_UNKNOWN.into()),
+    }
     let Some((frame, title)) = &f.window else { return Err(FOCUS_UNKNOWN.into()) };
     if !same(*frame, target.0) {
         return Ok(false);
@@ -296,6 +398,7 @@ pub struct Hit {
 /// и казахской раскладках оно работает по латинским буквам. None — такой клавиши нет.
 pub fn layout_key(c: char, shortcut: bool) -> Option<Hit> {
     MainThreadMarker::new()?; // раскладку можно спрашивать только из главного потока
+    pump();
     unsafe {
         let src = TISCopyCurrentKeyboardLayoutInputSource();
         if src.is_null() {
@@ -336,7 +439,7 @@ const BUTTONS: [(&str, &str); 2] = [("Нет", "\r"), ("Да", "")];
 const ESC: u16 = 53;
 
 fn is_yes(r: NSModalResponse) -> bool {
-    r == unsafe { NSAlertSecondButtonReturn }
+    r == NSAlertSecondButtonReturn
 }
 
 fn build(title: &str, text: &str, mtm: MainThreadMarker) -> Retained<NSAlert> {
@@ -400,6 +503,7 @@ mod tests {
     fn text_area() -> Focus {
         Focus {
             frontmost: Some(true),
+            owns_keys: Some(true),
             window: Some((DOC, "Документ 1".into())),
             role: Some("AXTextArea".into()),
             subrole: Some(Ok(None)),
@@ -437,6 +541,9 @@ mod tests {
         assert_eq!(focused_here(&f, &me, &[other]), Ok(false));
         assert_eq!(focused_here(&Focus { frontmost: Some(false), ..text_area() }, &me, &[]), Ok(false));
         assert!(focused_here(&Focus { frontmost: None, ..text_area() }, &me, &[]).is_err());
+        // Поверх открыт Spotlight: приложение впереди, но клавиши уходят не ему.
+        assert_eq!(focused_here(&Focus { owns_keys: Some(false), ..text_area() }, &me, &[]), Ok(false));
+        assert!(focused_here(&Focus { owns_keys: None, ..text_area() }, &me, &[]).is_err());
         assert!(focused_here(&Focus { window: None, ..text_area() }, &me, &[]).is_err());
     }
 

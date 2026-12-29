@@ -44,11 +44,22 @@ pub struct Stop {
     /// Миллисекунды от `born` до последнего опроса клавиш и мыши; 0 — опроса ещё не было.
     beat: AtomicU64,
     born: Instant,
+    /// Левая кнопка мыши сейчас удерживается нами: при стопе её отпускает сам поток стопа.
+    held: AtomicBool,
 }
 
 impl Stop {
     pub fn new() -> Self {
-        Stop { flag: AtomicBool::new(false), beat: AtomicU64::new(0), born: Instant::now() }
+        Stop { flag: AtomicBool::new(false), beat: AtomicU64::new(0), born: Instant::now(), held: AtomicBool::new(false) }
+    }
+
+    pub fn set_held(&self) {
+        self.held.store(true, Ordering::SeqCst);
+    }
+
+    /// Забрать право отпустить кнопку: true получает только один из потоков.
+    pub fn take_held(&self) -> bool {
+        self.held.swap(false, Ordering::SeqCst)
     }
 
     pub fn beat(&self) {
@@ -147,7 +158,13 @@ fn still_granted() -> bool {
 }
 
 /// Ждать доступ сколько нужно, затем опрашивать, пока он есть. Возвращается, когда доступ отозван.
-fn watch<D>(stop: &Stop, open: impl Fn() -> Option<D>, granted: impl Fn() -> bool, poll: impl Fn(&D) -> Option<&'static str>) {
+fn watch<D>(
+    stop: &Stop,
+    open: impl Fn() -> Option<D>,
+    granted: impl Fn() -> bool,
+    poll: impl Fn(&D) -> Option<&'static str>,
+    release: impl Fn(),
+) {
     let mut said = false;
     let dev = loop {
         if let Some(d) = open() {
@@ -172,6 +189,10 @@ fn watch<D>(stop: &Stop, open: impl Fn() -> Option<D>, granted: impl Fn() -> boo
                 crate::journal::write("kill_switch", None, serde_json::json!({}), Ok(how));
             }
         }
+        // ИИ после стопа может больше ничего не вызвать — кнопку мыши отпускаем здесь.
+        if stop.stopped() && stop.take_held() {
+            release();
+        }
         stop.beat();
         std::thread::sleep(POLL);
     }
@@ -192,7 +213,7 @@ pub fn start() -> Arc<Stop> {
             } else {
                 None
             }
-        });
+        }, crate::platform::release_left);
     });
     stop
 }
@@ -243,7 +264,7 @@ mod tests {
         let (t, asked) = (s.clone(), Arc::new(AtomicU32::new(0)));
         let a = asked.clone();
         std::thread::spawn(move || {
-            watch(&t, || (a.fetch_add(1, Ordering::SeqCst) >= 3).then_some(()), || true, |_| None)
+            watch(&t, || (a.fetch_add(1, Ordering::SeqCst) >= 3).then_some(()), || true, |_| None, || ())
         });
         assert_eq!(s.check_start(), Ok(()));
         assert!(asked.load(Ordering::SeqCst) >= 4);
@@ -253,7 +274,22 @@ mod tests {
     #[test]
     fn revoked_permission_stops_actions() {
         let s = Stop::new();
-        watch(&s, || Some(()), || false, |_| None);
+        watch(&s, || Some(()), || false, |_| None, || ());
         assert_eq!(s.check(), Err(NOT_ALIVE.to_string()));
+    }
+
+    /// Стоп при удерживаемой кнопке мыши: её отпускает поток стопа, ровно один раз.
+    #[test]
+    fn stop_releases_mouse_button() {
+        let (s, n, polls) = (Stop::new(), AtomicU32::new(0), AtomicU32::new(0));
+        s.set_held();
+        watch(&s, || Some(()), || polls.load(Ordering::SeqCst) < 25, |_| {
+            polls.fetch_add(1, Ordering::SeqCst);
+            Some("hotkey")
+        }, || {
+            n.fetch_add(1, Ordering::SeqCst);
+        });
+        assert!(s.stopped());
+        assert_eq!(n.load(Ordering::SeqCst), 1);
     }
 }

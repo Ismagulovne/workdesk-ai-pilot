@@ -6,8 +6,32 @@ use enigo::Key;
 pub fn combo(text: &str) -> Result<Vec<Key>, String> {
     let keys = parse_combo(text)?;
     #[cfg(target_os = "macos")]
+    if leaves_window(&keys) {
+        return Err(format!("сочетание «{text}» действует на всю систему, а не на выбранное окно, — оно отклонено"));
+    }
+    #[cfg(target_os = "macos")]
     let keys = resolve(keys, crate::mac::layout_key)?;
     Ok(keys)
+}
+
+/// Нажмёт ли сочетание кнопку, на которой стоит фокус: Enter, пробел, Ctrl+M и Ctrl+J.
+pub fn acts_like_enter(keys: &[Key]) -> bool {
+    let ctrl = keys.contains(&Key::Control);
+    keys.iter().any(|k| matches!(k, Key::Return | Key::Space) || (ctrl && (*k == char_key('m') || *k == char_key('j'))))
+}
+
+/// Сочетания macOS, которые открывают Spotlight, переключают программы и рабочие столы,
+/// снимают экран или блокируют Mac.
+#[cfg(target_os = "macos")]
+fn leaves_window(keys: &[Key]) -> bool {
+    let has = |k: Key| keys.contains(&k);
+    let any = |l: &[Key]| l.iter().any(|k| keys.contains(k));
+    let digits = [Key::Unicode('3'), Key::Unicode('4'), Key::Unicode('5'), Key::Unicode('6')];
+    (has(Key::Meta) && any(&[Key::Space, Key::Tab]))
+        || (has(Key::Meta) && has(Key::Alt) && has(Key::Escape))
+        || (has(Key::Meta) && has(Key::Shift) && any(&digits))
+        || (has(Key::Meta) && has(Key::Control) && has(Key::Unicode('q')))
+        || (has(Key::Control) && any(&[Key::Space, Key::UpArrow, Key::DownArrow, Key::LeftArrow, Key::RightArrow]))
 }
 
 pub fn parse_combo(text: &str) -> Result<Vec<Key>, String> {
@@ -79,7 +103,7 @@ pub fn parse_key(name: &str) -> Result<Key, String> {
         _ => {
             let mut chars = n.chars();
             match (chars.next(), chars.next()) {
-                (Some(c), None) => char_key(c),
+                (Some(c), None) if !c.is_control() => char_key(c),
                 _ => return Err(format!("неизвестная клавиша: {name}")),
             }
         }
@@ -136,5 +160,28 @@ mod tests {
         assert_eq!(resolve(vec![Key::Meta, Key::Unicode('s')], find).unwrap(), vec![Key::Meta, Key::Other(1)]);
         assert_eq!(resolve(vec![Key::Unicode('+')], find).unwrap(), vec![Key::Shift, Key::Other(24)]);
         assert_eq!(resolve(vec![Key::Return], find).unwrap(), vec![Key::Return]);
+    }
+
+    #[test]
+    fn enter_in_disguise() {
+        for c in ["Return", "kp_enter", "space", "ctrl+m", "ctrl+J", "shift+space"] {
+            assert!(acts_like_enter(&parse_combo(c).unwrap()), "{c}");
+        }
+        for c in ["m", "Tab", "ctrl+s"] {
+            assert!(!acts_like_enter(&parse_combo(c).unwrap()), "{c}");
+        }
+        // U+0003 в раскладках macOS — это Enter цифрового блока.
+        assert!(parse_combo("\u{3}").is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn system_wide_combos_refused() {
+        for c in ["cmd+space", "cmd+tab", "cmd+shift+4", "ctrl+left", "cmd+alt+esc", "ctrl+cmd+q"] {
+            assert!(combo(c).unwrap_err().contains("на всю систему"), "{c}");
+        }
+        for c in ["cmd+s", "cmd+left", "alt+left", "shift+tab"] {
+            assert!(!leaves_window(&parse_combo(c).unwrap()), "{c}");
+        }
     }
 }

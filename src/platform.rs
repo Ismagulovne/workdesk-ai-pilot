@@ -37,6 +37,23 @@ pub fn confirm(title: &str, text: &str) -> bool {
     }
 }
 
+/// Отпустить левую кнопку мыши там, где сейчас курсор (вызывает поток стопа).
+pub fn release_left() {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some((x, y)) = crate::mac::cursor() {
+            crate::mac::button(crate::mac::LEFT, false, x, y, 1, 0);
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        use enigo::Mouse;
+        if let Ok(mut en) = enigo::Enigo::new(&enigo::Settings::default()) {
+            let _ = en.button(enigo::Button::Left, enigo::Direction::Release);
+        }
+    }
+}
+
 pub fn init() {
     #[cfg(windows)]
     {
@@ -100,9 +117,10 @@ mod imp {
 
 /// Ввод текста на Windows: каждый UTF-16 символ — отдельные SendInput «нажать» и «отпустить»
 /// (KEYEVENTF_UNICODE) с паузами. Пачка событий от enigo в Блокноте Windows 11 теряла
-/// и дублировала символы. Стоп прерывает ввод с ошибкой.
+/// и дублировала символы. Перед каждым символом — `check` (стоп, фокус,
+/// поле пароля), его ошибка прерывает ввод.
 #[cfg(windows)]
-pub fn type_unicode(text: &str, stop: &crate::killswitch::Stop) -> Result<(), String> {
+pub fn type_unicode(text: &str, check: &dyn Fn() -> Result<(), String>) -> Result<(), String> {
     use std::time::Duration;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
@@ -125,7 +143,7 @@ pub fn type_unicode(text: &str, stop: &crate::killswitch::Stop) -> Result<(), St
     }
     let mut buf = [0u16; 2];
     for c in text.chars() {
-        stop.check()?;
+        check()?;
         for &unit in c.encode_utf16(&mut buf).iter() {
             send(unit, false)?;
             std::thread::sleep(Duration::from_millis(4));

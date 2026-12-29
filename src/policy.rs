@@ -31,6 +31,9 @@ pub fn typing_allowed(cfg: &Config, title: &str) -> Result<(), String> {
 
 /// Нельзя вводить номера банковских карт и похожие на секреты строки.
 pub fn text_allowed(text: &str) -> Result<(), String> {
+    if text.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')) {
+        return Err("ввод отклонён: в тексте есть управляющие символы".into());
+    }
     if has_card_number(text) {
         return Err("ввод запрещён: в тексте номер банковской карты. Платёжные данные вводит человек.".into());
     }
@@ -94,6 +97,8 @@ mod tests {
     fn tokens() {
         assert!(text_allowed("ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaa").is_err());
         assert!(text_allowed("обычный текст письма").is_ok());
+        assert!(text_allowed("строка\n\tещё").is_ok());
+        assert!(text_allowed("\u{3}").is_err());
     }
 
     #[test]
