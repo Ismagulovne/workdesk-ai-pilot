@@ -116,9 +116,9 @@ pub fn bundle_id(pid: u32) -> Option<String> {
     Some(app.bundleIdentifier()?.to_string())
 }
 
-/// Запущенная программа подписана Apple или разработчиком с сертификатом Apple (App Store,
-/// Developer ID) и подпись цела. Самоподписанные (ad-hoc) не проходят. Не удалось проверить - нет.
-pub fn signed_by_known_developer(pid: u32) -> bool {
+/// Подпись запущенной программы цела и выполняет требование `requirement` (язык требований
+/// подписи Apple, см. pilot::sign_requirement). Не удалось проверить - нет.
+pub fn signature_meets(pid: u32, requirement: &str) -> bool {
     unsafe {
         let n = pid as i32;
         let num = CFNumberCreate(null(), 3 /* kCFNumberSInt32Type */, (&n as *const i32).cast());
@@ -141,7 +141,7 @@ pub fn signed_by_known_developer(pid: u32) -> bool {
             return false;
         }
         let code = Cf(code);
-        let text = NSString::from_str("anchor apple generic"); // NSString и CFString - один объект
+        let text = NSString::from_str(requirement); // NSString и CFString - один объект
         let mut req: CFTypeRef = null();
         if SecRequirementCreateWithString(Retained::as_ptr(&text).cast(), 0, &mut req) != 0 || req.is_null() {
             return false;

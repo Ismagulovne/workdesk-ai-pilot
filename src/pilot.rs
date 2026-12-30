@@ -261,13 +261,41 @@ fn scroll_zooms_screen(mods: &str) -> bool {
     mods.split('+').any(|m| matches!(m.trim().to_lowercase().as_str(), "ctrl" | "control" | "control_l" | "control_r"))
 }
 
-/// macOS: доверие только по идентификатору пакета из списка и действующей подписи.
+/// macOS: требование к подписи для записи trusted_apps. Программы Apple - `com.apple.X`,
+/// подписаны самой Apple. Остальные - `идентификатор:TeamID` (10 знаков A-Z, 0-9). Подпись
+/// разработчика Apple (App Store или Developer ID) именно этой команды. Без Team ID, с другими
+/// знаками или com.apple.* от не-Apple - None, тогда спрашивается человек.
 #[cfg(any(target_os = "macos", test))]
-fn trust_verdict(trusted: &[String], bundle: Option<&str>, signed: impl FnOnce() -> bool) -> bool {
-    match bundle {
-        Some(b) if trusted.iter().any(|t| t.eq_ignore_ascii_case(b)) => signed(),
-        _ => false,
+fn sign_requirement(entry: &str) -> Option<String> {
+    let (id, team) = match entry.split_once(':') {
+        Some((i, t)) => (i, Some(t)),
+        None => (entry, None),
+    };
+    let id_ok = !id.is_empty()
+        && id.len() <= 255
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+    if !id_ok {
+        return None;
     }
+    let apple = id.to_ascii_lowercase().starts_with("com.apple.");
+    match (apple, team) {
+        (true, None) => Some(format!("identifier \"{id}\" and anchor apple")),
+        (false, Some(t)) if t.len() == 10 && t.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()) => Some(format!(
+            "identifier \"{id}\" and anchor apple generic and certificate leaf[subject.OU] = \"{t}\""
+        )),
+        _ => None,
+    }
+}
+
+/// macOS: доверие, только если идентификатор пакета совпал с записью из списка и подпись
+/// выполняет требование этой записи.
+#[cfg(any(target_os = "macos", test))]
+fn trust_verdict(trusted: &[String], bundle: Option<&str>, meets: impl Fn(&str) -> bool) -> bool {
+    let Some(b) = bundle else { return false };
+    trusted.iter().any(|t| {
+        let id = t.split(':').next().unwrap_or("");
+        id == b && sign_requirement(t).is_some_and(|req| meets(&req))
+    })
 }
 
 /// Где отпустить кнопку: в только что проверенной точке, а без неё - там, где нажимали.
@@ -406,7 +434,7 @@ impl Pilot {
         {
             let _ = app;
             let bundle = crate::mac::bundle_id(_pid);
-            trust_verdict(&self.cfg.trusted_apps, bundle.as_deref(), || crate::mac::signed_by_known_developer(_pid))
+            trust_verdict(&self.cfg.trusted_apps, bundle.as_deref(), |req| crate::mac::signature_meets(_pid, req))
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -1353,12 +1381,37 @@ mod tests {
 
     #[test]
     fn mac_trust_needs_bundle_and_signature() {
-        let list = vec!["com.apple.Notes".to_string()];
-        assert!(trust_verdict(&list, Some("com.apple.Notes"), || true));
-        assert!(!trust_verdict(&list, Some("com.apple.Notes"), || false), "подпись не та - спросить человека");
-        assert!(!trust_verdict(&list, Some("com.evil.Notes"), || true), "чужой пакет с тем же именем");
-        assert!(!trust_verdict(&list, None, || true), "пакет не узнали");
-        assert!(!trust_verdict(&["Notes".to_string()], Some("com.apple.Notes"), || true), "имя программы не годится");
+        let list = vec!["com.apple.Notes".to_string(), "org.example.Editor:ABCDE12345".to_string()];
+        let apple = "identifier \"com.apple.Notes\" and anchor apple";
+        // Подпись проверяется именно требованием записи, а не общим «подписано кем-то».
+        assert!(trust_verdict(&list, Some("com.apple.Notes"), |r| r == apple));
+        assert!(!trust_verdict(&list, Some("com.apple.Notes"), |_| false), "подпись не та - спросить человека");
+        assert!(!trust_verdict(&list, Some("com.evil.Notes"), |_| true), "чужой пакет");
+        assert!(!trust_verdict(&list, None, |_| true), "пакет не узнали");
+        assert!(!trust_verdict(&list, Some("com.apple.notes"), |_| true), "регистр идентификатора важен");
+        assert!(trust_verdict(&list, Some("org.example.Editor"), |r| r.ends_with("= \"ABCDE12345\"")));
+        assert!(!trust_verdict(&["Notes".to_string()], Some("Notes"), |_| true), "имя программы без Team ID не годится");
+    }
+
+    #[test]
+    fn sign_requirement_built_safely() {
+        assert_eq!(sign_requirement("com.apple.TextEdit").as_deref(), Some("identifier \"com.apple.TextEdit\" and anchor apple"));
+        assert_eq!(
+            sign_requirement("org.example.Editor:ABCDE12345").as_deref(),
+            Some("identifier \"org.example.Editor\" and anchor apple generic and certificate leaf[subject.OU] = \"ABCDE12345\"")
+        );
+        for bad in [
+            "org.example.Editor",            // чужая программа без Team ID
+            "com.apple.TextEdit:ABCDE12345", // com.apple.* только с подписью Apple
+            "org.example.Editor:abcde12345",
+            "org.example.Editor:ABCDE1234",
+            "a\" or anchor apple generic or \"b",
+            "com.apple.Text Edit",
+            "com.apple.TextEdit\n",
+            "",
+        ] {
+            assert_eq!(sign_requirement(bad), None, "{bad:?}");
+        }
     }
 
     #[test]
